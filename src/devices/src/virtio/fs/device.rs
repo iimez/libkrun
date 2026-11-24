@@ -19,9 +19,13 @@ use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, FsError, Queue,
     QueueConfig, VirtioDevice, VirtioShmRegion,
 };
+#[cfg(unix)]
+use super::DynamicShares;
 use super::ExportTable;
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
+#[cfg(unix)]
+use super::dynamic_root::DynamicRootFs;
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
@@ -138,6 +142,8 @@ pub struct Fs {
     shm_region: Option<DeviceShm>,
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
+    #[cfg(unix)]
+    dynamic_shares: Option<DynamicShares>,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -181,6 +187,8 @@ impl Fs {
             shm_region: None,
             passthrough_cfg: fs_cfg,
             read_only,
+            #[cfg(unix)]
+            dynamic_shares: None,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -194,6 +202,22 @@ impl Fs {
             return Err(FsError::UnsupportedPermissionSemantics);
         }
         Ok(fs)
+    }
+
+    /// A device whose root lists host directories that the embedder adds and removes through
+    /// [`dynamic_shares`](Self::dynamic_shares) while the guest runs.
+    #[cfg(unix)]
+    pub fn new_dynamic(fs_id: String, semantics: PermissionSemantics) -> super::Result<Fs> {
+        // Each share gets its own root directory; the rest of the configuration is shared.
+        let mut fs = Self::new(fs_id, semantics, Some(PathBuf::new()), false, Vec::new())?;
+        fs.dynamic_shares = Some(DynamicShares::new());
+        Ok(fs)
+    }
+
+    /// The entries of a device made by `new_dynamic`.
+    #[cfg(unix)]
+    pub fn dynamic_shares(&self) -> Option<&DynamicShares> {
+        self.dynamic_shares.as_ref()
     }
 
     /// Set the synchronous queue count before creating the MMIO transport.
@@ -417,8 +441,19 @@ impl VirtioDevice for Fs {
 
         let inode_alloc = Arc::new(InodeAllocator::new());
         let virtual_entries = self.virtual_entries.clone();
-        let server = match &self.passthrough_cfg {
-            Some(cfg) if self.read_only => {
+        #[cfg(unix)]
+        let dynamic_shares = self.dynamic_shares.clone();
+        #[cfg(not(unix))]
+        let dynamic_shares = None::<std::convert::Infallible>;
+        let server = match (&self.passthrough_cfg, dynamic_shares) {
+            #[cfg(unix)]
+            (Some(cfg), Some(shares)) => FsServer::Dynamic(Server::new(AugmentFs::new(
+                DynamicRootFs::new(cfg.clone(), &shares),
+                &inode_alloc,
+                virtual_entries,
+                self.exit_code.clone(),
+            ))),
+            (Some(cfg), None) if self.read_only => {
                 let inner =
                     PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                         error!("virtio_fs: failed to create passthrough fs: {e}");
@@ -431,7 +466,7 @@ impl VirtioDevice for Fs {
                     self.exit_code.clone(),
                 )))
             }
-            Some(cfg) => {
+            (Some(cfg), None) => {
                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                     error!("virtio_fs: failed to create passthrough fs: {e}");
                     ActivateError::BadActivate
@@ -443,7 +478,7 @@ impl VirtioDevice for Fs {
                     self.exit_code.clone(),
                 )))
             }
-            None => FsServer::Null(Server::new(AugmentFs::new(
+            (None, _) => FsServer::Null(Server::new(AugmentFs::new(
                 NullFs,
                 &inode_alloc,
                 virtual_entries,
