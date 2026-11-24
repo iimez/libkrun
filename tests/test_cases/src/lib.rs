@@ -130,6 +130,20 @@ mod test_virtiofs_dynamic_shares;
 #[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_virtiofs_dynamic_shares::TestVirtiofsDynamicShares;
 
+// FsDevice::set_policy() has no C API, so this test needs libkrun linked as a Rust crate.
+#[cfg(all(
+    unix,
+    any(feature = "host", target_os = "linux"),
+    not(feature = "dynamic-linking")
+))]
+mod test_virtiofs_policy;
+#[cfg(all(
+    unix,
+    any(feature = "host", target_os = "linux"),
+    not(feature = "dynamic-linking")
+))]
+use test_virtiofs_policy::TestVirtiofsPolicy;
+
 #[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_guest_connect;
 #[cfg(any(unix, all(windows, feature = "static-linking")))]
@@ -768,6 +782,12 @@ fn unix_test_cases() -> Vec<TestCase> {
             "virtiofs-dynamic-shares",
             Box::new(TestVirtiofsDynamicShares),
         ),
+        #[cfg(all(
+            unix,
+            any(feature = "host", target_os = "linux"),
+            not(feature = "dynamic-linking")
+        ))]
+        TestCase::new("virtiofs-policy", Box::new(TestVirtiofsPolicy)),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         TestCase::new("virtio-pci", Box::new(TestVirtioPci)),
         #[cfg(target_os = "linux")]
