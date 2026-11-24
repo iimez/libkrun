@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -46,7 +47,7 @@ fn share_name(name: &str) -> io::Result<CString> {
 
 #[derive(Clone)]
 struct ShareConfig {
-    host_path: String,
+    host_path: PathBuf,
     read_only: bool,
 }
 
@@ -77,7 +78,7 @@ impl DynamicShares {
     /// Fails with `EINVAL` if `name` is not a single path component, with `EEXIST` if an entry
     /// has that name, and with the error of opening `host_path` if this process can't open it
     /// for reading.
-    pub fn add(&self, name: &str, host_path: &str, read_only: bool) -> io::Result<()> {
+    pub fn add(&self, name: &str, host_path: &Path, read_only: bool) -> io::Result<()> {
         let name = share_name(name)?;
         let mut list = self.list.lock().unwrap();
         if list.shares.contains_key(&name) {
@@ -87,7 +88,7 @@ impl DynamicShares {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         let config = ShareConfig {
-            host_path: host_path.to_owned(),
+            host_path: host_path.to_path_buf(),
             read_only,
         };
         if let Some(shares) = list.served.upgrade() {
@@ -245,7 +246,7 @@ impl DynamicRootFs {
             .retain(|name, config| match served.attach(name.clone(), config) {
                 Ok(()) => true,
                 Err(e) => {
-                    error!("virtio-fs: can't share {}: {e}", config.host_path);
+                    error!("virtio-fs: can't share {}: {e}", config.host_path.display());
                     false
                 }
             });

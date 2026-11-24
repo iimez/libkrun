@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
+#[cfg(all(unix, not(any(feature = "tee", feature = "aws-nitro"))))]
+use std::io;
 use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
@@ -738,6 +740,54 @@ impl<'vmm> FsDevice<'vmm> {
         Self::new_inner(tag, None, false)
     }
 
+    /// Create a virtiofs device whose root lists host directories that are added and removed
+    /// while the VM runs, through the handle returned by
+    /// [`dynamic_shares`](Self::dynamic_shares).
+    ///
+    /// The root is a read-only directory that lists one directory per entry. The permission
+    /// semantics, cache policy and cache timeouts set on this device apply to every entry; the
+    /// root and its entries are always looked up without caching. DAX is not supported:
+    /// attaching the device with a DAX window set returns `InvalidParam`.
+    ///
+    /// Returns `ConfigurationError::Internal` on Windows, where the device is not implemented.
+    pub fn new_dynamic(tag: &str) -> Result<Self, ConfigurationError> {
+        #[cfg(unix)]
+        {
+            let fs =
+                devices::virtio::Fs::new_dynamic(tag.to_string(), PermissionSemantics::LinuxComplete)
+                    .map_err(|e| {
+                        ConfigurationError::Internal(
+                            format!("cannot create the virtio-fs device: {e:?}").into(),
+                        )
+                    })?;
+            Ok(Self::with_fs(tag, fs))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tag;
+            Err(dynamic_shares_unsupported())
+        }
+    }
+
+    /// The handle that adds and removes the entries of a device made by
+    /// [`new_dynamic`](Self::new_dynamic). It stays usable after the device is attached
+    /// and the VM is running. Returns `ConfigurationError::InvalidArg` for any other device, and
+    /// `ConfigurationError::Internal` on Windows.
+    pub fn dynamic_shares(&self) -> Result<DynamicShares, ConfigurationError> {
+        #[cfg(unix)]
+        {
+            let fs = self.inner.lock().unwrap();
+            let inner = fs.dynamic_shares().ok_or_else(|| {
+                ConfigurationError::invalid_arg("device", "not a device made by new_dynamic")
+            })?;
+            Ok(DynamicShares {
+                inner: inner.clone(),
+            })
+        }
+        #[cfg(not(unix))]
+        Err(dynamic_shares_unsupported())
+    }
+
     /// Set a pre-built [`FsOverlay`] on this device.
     ///
     /// The overlay entries are resolved (applied to the underlying
@@ -873,14 +923,122 @@ impl<'vmm> FsDevice<'vmm> {
             )
         })?;
 
-        Ok(Self {
+        Ok(Self::with_fs(tag, fs))
+    }
+
+    fn with_fs(tag: &str, fs: devices::virtio::Fs) -> Self {
+        Self {
             inner: Arc::new(Mutex::new(fs)),
             tag: tag.to_string(),
             shm_size: None,
             overlay: None,
             _lifetime: PhantomData,
-        })
+        }
     }
+}
+
+/// The directories at the root of a virtiofs device made by [`FsDevice::new_dynamic`], which
+/// can change while the VM runs.
+///
+/// Every handle of a device refers to the same entries. The methods may be called from any
+/// thread, before the VM starts or while it runs; a guest that has mounted the device sees a
+/// change the next time it looks a name up or lists the root. An entry whose directory can't
+/// be served when the VM starts is logged and dropped.
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub struct DynamicShares {
+    #[cfg(unix)]
+    inner: devices::virtio::fs::DynamicShares,
+}
+
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(
+        send,
+        sync,
+        cfg = "not(any(feature = \"tee\", feature = \"aws-nitro\"))"
+    )
+)]
+#[cfg_attr(
+    not(feature = "ffi"),
+    cfg(not(any(feature = "tee", feature = "aws-nitro")))
+)]
+impl DynamicShares {
+    /// Show the host directory `host_path` as the directory `name` at the root of the device.
+    ///
+    /// `name` must be a single path component that no entry has. This process must be able to
+    /// open `host_path` for reading: when it runs in a sandbox that limits which files it can
+    /// open, the guest would otherwise see the name but nothing under it. Returns
+    /// `ConfigurationError::InvalidArg` for a bad or taken name, or a path that doesn't exist
+    /// or isn't a directory.
+    pub fn add(&self, name: &str, host_path: &Path) -> Result<(), ConfigurationError> {
+        self.add_share(name, host_path, false)
+    }
+
+    /// As [`add`](Self::add), and every write to the directory is refused with `EROFS`.
+    pub fn add_read_only(&self, name: &str, host_path: &Path) -> Result<(), ConfigurationError> {
+        self.add_share(name, host_path, true)
+    }
+
+    /// Hide the entry `name` from the guest.
+    ///
+    /// The guest can no longer look the name up, and the root no longer lists it. What the
+    /// guest holds open under it, a file or a working directory, keeps working until the guest
+    /// lets go of it, as with a directory removed while in use, and data the guest has cached
+    /// stays readable to it. Returns `ConfigurationError::InvalidArg` if there is no entry
+    /// `name`.
+    pub fn remove(&self, name: &str) -> Result<(), ConfigurationError> {
+        #[cfg(unix)]
+        {
+            self.inner
+                .remove(name)
+                .map_err(|e| dynamic_share_error("name", e))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            Err(dynamic_shares_unsupported())
+        }
+    }
+}
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+impl DynamicShares {
+    fn add_share(
+        &self,
+        name: &str,
+        host_path: &Path,
+        read_only: bool,
+    ) -> Result<(), ConfigurationError> {
+        #[cfg(unix)]
+        {
+            self.inner
+                .add(name, host_path, read_only)
+                .map_err(|e| match e.raw_os_error() {
+                    Some(libc::ENOENT | libc::ENOTDIR) => dynamic_share_error("host_path", e),
+                    _ => dynamic_share_error("name", e),
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, host_path, read_only);
+            Err(dynamic_shares_unsupported())
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(feature = "tee", feature = "aws-nitro"))))]
+fn dynamic_share_error(argument: &'static str, e: io::Error) -> ConfigurationError {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::EINVAL | libc::EEXIST | libc::ENOTDIR) => {
+            ConfigurationError::invalid_arg(argument, e.to_string())
+        }
+        _ => ConfigurationError::Internal(format!("dynamic share: {e}").into()),
+    }
+}
+
+#[cfg(all(not(unix), not(any(feature = "tee", feature = "aws-nitro"))))]
+fn dynamic_shares_unsupported() -> ConfigurationError {
+    ConfigurationError::Internal("dynamic shares are not supported on this host".into())
 }
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -917,6 +1075,14 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
                 ));
             }
             fs.set_num_sync_queues(ctx.num_sync_queues);
+            // The dynamic root serves no DAX mappings.
+            #[cfg(unix)]
+            if self.shm_size.is_some() && fs.dynamic_shares().is_some() {
+                return Err(ConfigurationError::invalid_arg(
+                    "dax_window_size",
+                    "a device with dynamic shares serves no DAX window",
+                ));
+            }
             // Resolve overlay entries and opt-in exit-code ioctl
             if let Some(overlay) = self.overlay {
                 if overlay.exit_code_ioctl {
