@@ -29,6 +29,8 @@ use super::dynamic_root::DynamicRootFs;
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
+#[cfg(unix)]
+use super::policy::FsPolicy;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
@@ -144,6 +146,8 @@ pub struct Fs {
     read_only: bool,
     #[cfg(unix)]
     dynamic_shares: Option<DynamicShares>,
+    #[cfg(unix)]
+    policy: Option<Arc<dyn FsPolicy>>,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -189,6 +193,8 @@ impl Fs {
             read_only,
             #[cfg(unix)]
             dynamic_shares: None,
+            #[cfg(unix)]
+            policy: None,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -336,6 +342,16 @@ impl Fs {
         Some(cfg.export_fsid)
     }
 
+    /// Check the requests of the guest with `policy` before serving them.
+    #[cfg(unix)]
+    pub fn set_policy(&mut self, policy: Arc<dyn FsPolicy>) -> super::Result<()> {
+        if self.passthrough_cfg.is_none() || self.dynamic_shares.is_some() {
+            return Err(FsError::NoHostDirectory);
+        }
+        self.policy = Some(policy);
+        Ok(())
+    }
+
     pub fn add_virtual_entry(&mut self, entry: VirtualDirEntry<'static>) {
         self.virtual_entries.push(entry);
     }
@@ -442,18 +458,50 @@ impl VirtioDevice for Fs {
         let inode_alloc = Arc::new(InodeAllocator::new());
         let virtual_entries = self.virtual_entries.clone();
         #[cfg(unix)]
-        let dynamic_shares = self.dynamic_shares.clone();
+        let (dynamic_shares, policy) = (self.dynamic_shares.clone(), self.policy.clone());
+        // No other host has dynamic shares or checks a policy; this lets one match serve every
+        // host.
         #[cfg(not(unix))]
-        let dynamic_shares = None::<std::convert::Infallible>;
-        let server = match (&self.passthrough_cfg, dynamic_shares) {
+        let (dynamic_shares, policy) = (
+            None::<std::convert::Infallible>,
+            None::<std::convert::Infallible>,
+        );
+        let server = match (&self.passthrough_cfg, dynamic_shares, policy) {
             #[cfg(unix)]
-            (Some(cfg), Some(shares)) => FsServer::Dynamic(Server::new(AugmentFs::new(
+            (Some(cfg), Some(shares), _) => FsServer::Dynamic(Server::new(AugmentFs::new(
                 DynamicRootFs::new(cfg.clone(), &shares),
                 &inode_alloc,
                 virtual_entries,
                 self.exit_code.clone(),
             ))),
-            (Some(cfg), None) if self.read_only => {
+            #[cfg(unix)]
+            (Some(cfg), None, Some(policy)) if self.read_only => {
+                let inner =
+                    PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                        error!("virtio_fs: failed to create passthrough fs: {e}");
+                        ActivateError::BadActivate
+                    })?;
+                FsServer::CheckedReadOnly(Server::new(AugmentFs::new(
+                    PolicyFs::new(inner, policy),
+                    &inode_alloc,
+                    virtual_entries,
+                    self.exit_code.clone(),
+                )))
+            }
+            #[cfg(unix)]
+            (Some(cfg), None, Some(policy)) => {
+                let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                    error!("virtio_fs: failed to create passthrough fs: {e}");
+                    ActivateError::BadActivate
+                })?;
+                FsServer::CheckedReadWrite(Server::new(AugmentFs::new(
+                    PolicyFs::new(inner, policy),
+                    &inode_alloc,
+                    virtual_entries,
+                    self.exit_code.clone(),
+                )))
+            }
+            (Some(cfg), None, None) if self.read_only => {
                 let inner =
                     PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                         error!("virtio_fs: failed to create passthrough fs: {e}");
@@ -466,7 +514,7 @@ impl VirtioDevice for Fs {
                     self.exit_code.clone(),
                 )))
             }
-            (Some(cfg), None) => {
+            (Some(cfg), None, None) => {
                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                     error!("virtio_fs: failed to create passthrough fs: {e}");
                     ActivateError::BadActivate
@@ -478,7 +526,7 @@ impl VirtioDevice for Fs {
                     self.exit_code.clone(),
                 )))
             }
-            (None, _) => FsServer::Null(Server::new(AugmentFs::new(
+            (None, ..) => FsServer::Null(Server::new(AugmentFs::new(
                 NullFs,
                 &inode_alloc,
                 virtual_entries,

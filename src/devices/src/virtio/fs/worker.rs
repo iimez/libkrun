@@ -21,6 +21,8 @@ use super::descriptor_utils::{Reader, Writer};
 use super::dynamic_root::DynamicRootFs;
 use super::null_fs::NullFs;
 use super::passthrough::PassthroughFs;
+#[cfg(unix)]
+use super::policy::PolicyFs;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion};
@@ -31,6 +33,10 @@ pub(super) enum FsServer {
     Null(Server<AugmentFs<NullFs>>),
     #[cfg(unix)]
     Dynamic(Server<AugmentFs<DynamicRootFs>>),
+    #[cfg(unix)]
+    CheckedReadWrite(Server<AugmentFs<PolicyFs<PassthroughFs>>>),
+    #[cfg(unix)]
+    CheckedReadOnly(Server<AugmentFs<PolicyFs<PassthroughFsRo>>>),
 }
 
 impl FsServer {
@@ -62,6 +68,10 @@ impl FsServer {
             Null,
             #[cfg(unix)]
             Dynamic,
+            #[cfg(unix)]
+            CheckedReadWrite,
+            #[cfg(unix)]
+            CheckedReadOnly,
         )
     }
 }
