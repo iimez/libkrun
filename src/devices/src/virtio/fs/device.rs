@@ -345,7 +345,7 @@ impl Fs {
     /// Check the requests of the guest with `policy` before serving them.
     #[cfg(unix)]
     pub fn set_policy(&mut self, policy: Arc<dyn FsPolicy>) -> super::Result<()> {
-        if self.passthrough_cfg.is_none() || self.dynamic_shares.is_some() {
+        if self.passthrough_cfg.is_none() {
             return Err(FsError::NoHostDirectory);
         }
         self.policy = Some(policy);
@@ -468,12 +468,21 @@ impl VirtioDevice for Fs {
         );
         let server = match (&self.passthrough_cfg, dynamic_shares, policy) {
             #[cfg(unix)]
-            (Some(cfg), Some(shares), _) => FsServer::Dynamic(Server::new(AugmentFs::new(
+            (Some(cfg), Some(shares), None) => FsServer::Dynamic(Server::new(AugmentFs::new(
                 DynamicRootFs::new(cfg.clone(), &shares),
                 &inode_alloc,
                 virtual_entries,
                 self.exit_code.clone(),
             ))),
+            #[cfg(unix)]
+            (Some(cfg), Some(shares), Some(policy)) => {
+                FsServer::CheckedDynamic(Server::new(AugmentFs::new(
+                    PolicyFs::new(DynamicRootFs::new(cfg.clone(), &shares), policy),
+                    &inode_alloc,
+                    virtual_entries,
+                    self.exit_code.clone(),
+                )))
+            }
             #[cfg(unix)]
             (Some(cfg), None, Some(policy)) if self.read_only => {
                 let inner =
