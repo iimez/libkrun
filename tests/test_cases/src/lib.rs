@@ -125,6 +125,10 @@ use test_vsock_unix_half_close::TestVsockUnixHalfClose;
 mod test_vsock_unix_slow_reader;
 #[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_vsock_unix_slow_reader::TestVsockUnixSlowReader;
+#[cfg(any(feature = "host", target_os = "linux"))]
+mod test_virtiofs_dynamic_shares;
+#[cfg(any(feature = "host", target_os = "linux"))]
+use test_virtiofs_dynamic_shares::TestVirtiofsDynamicShares;
 
 #[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_guest_connect;
@@ -753,6 +757,11 @@ fn unix_test_cases() -> Vec<TestCase> {
         TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-append", Box::new(TestVirtiofsAppend)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "virtiofs-dynamic-shares",
+            Box::new(TestVirtiofsDynamicShares),
+        ),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         TestCase::new("virtio-pci", Box::new(TestVirtioPci)),
         #[cfg(target_os = "linux")]
