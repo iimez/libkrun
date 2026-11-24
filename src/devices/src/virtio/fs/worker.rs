@@ -34,6 +34,8 @@ pub(super) enum FsServer {
     #[cfg(unix)]
     Dynamic(Server<AugmentFs<DynamicRootFs>>),
     #[cfg(unix)]
+    CheckedDynamic(Server<AugmentFs<PolicyFs<DynamicRootFs>>>),
+    #[cfg(unix)]
     CheckedReadWrite(Server<AugmentFs<PolicyFs<PassthroughFs>>>),
     #[cfg(unix)]
     CheckedReadOnly(Server<AugmentFs<PolicyFs<PassthroughFsRo>>>),
@@ -68,6 +70,8 @@ impl FsServer {
             Null,
             #[cfg(unix)]
             Dynamic,
+            #[cfg(unix)]
+            CheckedDynamic,
             #[cfg(unix)]
             CheckedReadWrite,
             #[cfg(unix)]
