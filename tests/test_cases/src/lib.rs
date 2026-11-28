@@ -144,6 +144,20 @@ mod test_virtiofs_policy;
 ))]
 use test_virtiofs_policy::TestVirtiofsPolicy;
 
+// The policy has no C API either.
+#[cfg(all(
+    unix,
+    any(feature = "host", target_os = "linux"),
+    not(feature = "dynamic-linking")
+))]
+mod test_virtiofs_deferred;
+#[cfg(all(
+    unix,
+    any(feature = "host", target_os = "linux"),
+    not(feature = "dynamic-linking")
+))]
+use test_virtiofs_deferred::TestVirtiofsDeferred;
+
 #[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_guest_connect;
 #[cfg(any(unix, all(windows, feature = "static-linking")))]
@@ -788,6 +802,12 @@ fn unix_test_cases() -> Vec<TestCase> {
             not(feature = "dynamic-linking")
         ))]
         TestCase::new("virtiofs-policy", Box::new(TestVirtiofsPolicy)),
+        #[cfg(all(
+            unix,
+            any(feature = "host", target_os = "linux"),
+            not(feature = "dynamic-linking")
+        ))]
+        TestCase::new("virtiofs-deferred", Box::new(TestVirtiofsDeferred)),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         TestCase::new("virtio-pci", Box::new(TestVirtioPci)),
         #[cfg(target_os = "linux")]
