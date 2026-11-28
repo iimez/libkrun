@@ -174,6 +174,19 @@ fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
+/// Refuse a name a request carried that is not a single entry of a directory.
+///
+/// A name is resolved relative to the descriptor of its directory, so a `/` in it reaches an
+/// entry of another directory, one that starts with `/` an entry anywhere on the host, and `..`
+/// the directory above, which at the root is outside the shared directory.
+fn check_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(einval());
+    }
+    Ok(())
+}
+
 fn stat(f: &File) -> io::Result<libc::stat64> {
     let mut st = MaybeUninit::<libc::stat64>::zeroed();
 
@@ -785,6 +798,7 @@ impl PassthroughFs {
     }
 
     fn do_unlink(&self, parent: Inode, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        check_name(name)?;
         let data = self
             .inodes
             .read()
@@ -981,6 +995,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        check_name(name)?;
         let p = self
             .inodes
             .read()
@@ -1103,6 +1118,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        check_name(name)?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1211,6 +1227,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        check_name(name)?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1500,6 +1517,8 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
+        check_name(oldname)?;
+        check_name(newname)?;
         let old_inode = self
             .inodes
             .read()
@@ -1545,6 +1564,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        check_name(name)?;
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
         }
@@ -1582,6 +1602,7 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        check_name(newname)?;
         let data = self
             .inodes
             .read()
@@ -1625,6 +1646,7 @@ impl FileSystem for PassthroughFs {
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        check_name(name)?;
         // Set security context on symlink.
         if extensions.secctx.is_some() {
             unimplemented!("SECURITY_CTX is not supported and should not be used by the guest");
@@ -2356,7 +2378,11 @@ fn names_file(root: &File, relative: &Path, st: &libc::stat64) -> io::Result<boo
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::process;
 
     use utils::tempdir::TempDir;
 
@@ -2527,5 +2553,200 @@ mod tests {
              the server uid (the scoped_cred Drop regressed to restoring euid 0)"
         );
         Ok(())
+    }
+
+    const CTX: Context = Context {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+
+    /// A shared directory holding one entry, with a file beside the share that no name
+    /// of an entry can reach. Taken down with everything under it when a test ends.
+    struct Share {
+        base: PathBuf,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Share {
+        fn new(tag: &str) -> Share {
+            let base = env::temp_dir().join(format!("libkrun-fs-{tag}-{}", process::id()));
+            let root = base.join("share");
+            let outside = base.join("outside.txt");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("sub").join("inside.txt"), b"shared").unwrap();
+            fs::write(&outside, b"host").unwrap();
+            Share {
+                base,
+                root,
+                outside,
+            }
+        }
+
+        fn served(&self) -> PassthroughFs {
+            let cfg = Config {
+                root_dir: self.root.clone(),
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            fs
+        }
+    }
+
+    impl Drop for Share {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn a_listing_holds_only_the_entries_of_the_directory() {
+        let share = Share::new("listing");
+        let fs = share.served();
+        let (handle, _) = fs.opendir(CTX, fuse::ROOT_ID, 0).unwrap();
+        let handle = handle.unwrap();
+
+        let mut listed = Vec::new();
+        fs.readdir(CTX, fuse::ROOT_ID, handle, 4096, 0, |entry| {
+            listed.push(entry.name.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+        // The listing carries "." and ".." too, but no entry is looked up for them.
+        listed.retain(|name| name != b"." && name != b"..");
+        assert_eq!(listed, [b"sub"]);
+
+        let mut looked_up = Vec::new();
+        fs.readdirplus(CTX, fuse::ROOT_ID, handle, 4096, 0, |entry, found| {
+            if entry.name != b"." && entry.name != b".." {
+                looked_up.push((entry.name.to_vec(), found.attr.st_ino));
+            }
+            Ok(1)
+        })
+        .unwrap();
+        let sub = fs::metadata(share.root.join("sub")).unwrap();
+        assert_eq!(looked_up, [(b"sub".to_vec(), sub.ino())]);
+    }
+
+    fn name_of(path: &Path) -> CString {
+        CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    fn refused(result: io::Result<impl Sized>, what: &str) {
+        match result {
+            Ok(_) => panic!("{what}"),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{what}: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_entry_is_refused() {
+        for name in [c"a/b", c"a/", c"/etc", c"..", c".", c""] {
+            assert!(check_name(name).is_err(), "{name:?}");
+        }
+        for name in [c"a", c".a", c"..a", c"a.."] {
+            assert!(check_name(name).is_ok(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_stays_within_the_shared_directory() {
+        let share = Share::new("lookup");
+        let fs = share.served();
+
+        refused(
+            fs.lookup(CTX, fuse::ROOT_ID, c".."),
+            "`..` at the root reached the directory above the share",
+        );
+        refused(
+            fs.lookup(CTX, fuse::ROOT_ID, c"sub/inside.txt"),
+            "a separator in a name reached an entry of another directory",
+        );
+        refused(
+            fs.lookup(CTX, fuse::ROOT_ID, &name_of(&share.outside)),
+            "a name spelling a host path reached a file outside the share",
+        );
+    }
+
+    #[test]
+    fn a_name_that_escapes_changes_nothing_outside_the_share() {
+        let share = Share::new("change");
+        let fs = share.served();
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let ext = Extensions::default;
+        let made = c"../made";
+
+        refused(
+            fs.create(CTX, fuse::ROOT_ID, made, 0o644, false, 0, 0, ext()),
+            "create",
+        );
+        refused(fs.mkdir(CTX, fuse::ROOT_ID, made, 0o755, 0, ext()), "mkdir");
+        refused(
+            fs.mknod(CTX, fuse::ROOT_ID, made, libc::S_IFIFO | 0o644, 0, 0, ext()),
+            "mknod",
+        );
+        refused(
+            fs.symlink(CTX, c"sub", fuse::ROOT_ID, made, ext()),
+            "symlink",
+        );
+        refused(fs.link(CTX, sub, fuse::ROOT_ID, made), "link");
+        refused(
+            fs.rename(CTX, fuse::ROOT_ID, c"sub", fuse::ROOT_ID, made, 0),
+            "rename to",
+        );
+        refused(
+            fs.rename(
+                CTX,
+                fuse::ROOT_ID,
+                c"../outside.txt",
+                fuse::ROOT_ID,
+                c"taken",
+                0,
+            ),
+            "rename from",
+        );
+        refused(fs.unlink(CTX, fuse::ROOT_ID, c"../outside.txt"), "unlink");
+        refused(fs.rmdir(CTX, sub, c"../sub"), "rmdir");
+
+        assert!(!share.base.join("made").exists());
+        assert!(!share.root.join("taken").exists());
+        assert_eq!(fs::read(&share.outside).unwrap(), b"host");
+        assert!(share.root.join("sub").is_dir());
+    }
+
+    #[test]
+    fn readdirplus_looks_up_each_entry_by_its_whole_name() {
+        let share = Share::new("readdirplus");
+        fs::write(share.root.join("a"), b"").unwrap();
+        fs::write(share.root.join(".b"), b"").unwrap();
+        let fs = share.served();
+        let (handle, _) = fs.opendir(CTX, fuse::ROOT_ID, 0).unwrap();
+
+        let mut looked_up = Vec::new();
+        fs.readdirplus(
+            CTX,
+            fuse::ROOT_ID,
+            handle.unwrap(),
+            4096,
+            0,
+            |entry, found| {
+                looked_up.push((entry.name.to_vec(), found.attr.st_ino));
+                Ok(1)
+            },
+        )
+        .unwrap();
+        looked_up.sort();
+        let ino = |name| fs::metadata(share.root.join(name)).unwrap().ino();
+        assert_eq!(
+            looked_up,
+            [
+                (b".b".to_vec(), ino(".b")),
+                (b"a".to_vec(), ino("a")),
+                (b"sub".to_vec(), ino("sub")),
+            ]
+        );
     }
 }
