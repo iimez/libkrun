@@ -543,6 +543,17 @@ fn lstat(
     }
 }
 
+/// The root's attributes, without opening it: macOS has no `O_PATH`, and an open of a directory
+/// is a read of its entries to a sandbox around the VMM, which the share may not need to grant.
+/// Every later request reaches the root through its `/.vol` path.
+fn root_stat(root: &CString) -> io::Result<bindings::stat64> {
+    let st = lstat(&HOST_CTX, Ownership::Requester, root, true)?;
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP)));
+    }
+    Ok(st)
+}
+
 fn istat(
     ctx: &Context,
     ownership: Ownership,
@@ -678,20 +689,7 @@ pub struct PassthroughFs {
 impl PassthroughFs {
     pub fn new(cfg: Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<PassthroughFs> {
         let root = CString::new(cfg.root_dir.as_str()).expect("CString::new failed");
-
-        // Safe because this doesn't modify any memory and we check the return value.
-        let fd = unsafe {
-            libc::openat(
-                libc::AT_FDCWD,
-                root.as_ptr(),
-                libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
-        }
-
-        unsafe { libc::close(fd) };
+        root_stat(&root)?;
 
         Ok(PassthroughFs {
             inodes: RwLock::new(MultikeyBTreeMap::new()),
@@ -1375,32 +1373,7 @@ impl FileSystem for PassthroughFs {
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
-
-        // Safe because this doesn't modify any memory and we check the return value.
-        // We use `O_PATH` because we just want this for traversing the directory tree
-        // and not for actually reading the contents.
-        let fd = unsafe {
-            libc::openat(
-                libc::AT_FDCWD,
-                root.as_ptr(),
-                libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safe because we just opened this fd above.
-        let f = unsafe { File::from_raw_fd(fd) };
-
-        // Build a fake Context for fstat, it won't be using it anyways
-        // as it'll be only looking at the host's bits.
-        let ctx = Context {
-            uid: 0,
-            gid: 0,
-            pid: 0,
-        };
-        let st = fstat(&ctx, self.cfg.ownership(), f.as_raw_fd(), true)?;
+        let st = root_stat(&root)?;
 
         // Safe because this doesn't modify any memory and there is no need to check the return
         // value because this system call always succeeds. We need to clear the umask here because
@@ -2989,6 +2962,7 @@ impl HostNodes for PassthroughFs {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     const CTX: Context = Context {
@@ -3347,5 +3321,26 @@ mod tests {
         assert!(!share.root.join("taken").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
         assert!(share.root.join("sub").is_dir());
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_read_is_shared_and_walked() {
+        let share = ShareBesideAFile::new("unreadable");
+        // Search without read: the root can be walked through but not listed, as under a
+        // sandbox that grants the VMM one file in a directory and not the directory's entries.
+        fs::set_permissions(&share.root, fs::Permissions::from_mode(0o311)).unwrap();
+        let cfg = Config {
+            root_dir: share.root.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let inside = fs.lookup(CTX, sub, c"inside.txt").unwrap().inode;
+        assert!(fs.open(CTX, inside, false, libc::O_RDONLY as u32).is_ok());
+        let listed = fs.opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32);
+        fs::set_permissions(&share.root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(listed.is_err(), "the root was listed");
     }
 }
