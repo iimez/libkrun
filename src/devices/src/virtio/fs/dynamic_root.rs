@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::File;
 use std::io;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
@@ -78,15 +77,16 @@ impl DynamicShares {
     /// Show `host_path` in the guest as the directory `name` at the root of the filesystem.
     ///
     /// Fails with `EINVAL` if `name` is not a single path component, with `EEXIST` if an entry
-    /// has that name, and with the error of opening `host_path` if this process can't open it
-    /// for reading.
+    /// has that name, with `ENOTDIR` if `host_path` is not a directory, and with the error of
+    /// `stat()` if it can't be reached. The directory is not opened: an entry, like a share of
+    /// its own, needs no right to read the directory's entries, only to reach what is in it.
     pub fn add(&self, name: &str, host_path: &str, read_only: bool) -> io::Result<()> {
         let name = share_name(name)?;
         let mut list = self.list.lock().unwrap();
         if list.shares.contains_key(&name) {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
-        if !File::open(host_path)?.metadata()?.is_dir() {
+        if !std::fs::metadata(host_path)?.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         let config = ShareConfig {
@@ -965,7 +965,7 @@ impl FileSystem for DynamicRootFs {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::path::PathBuf;
 
     use super::*;
@@ -1103,6 +1103,22 @@ mod tests {
         let fs = mounted(&shares);
         let dir = lookup(&fs, fuse::ROOT_ID, "a").unwrap();
         lookup(&fs, dir.inode, "file").unwrap();
+    }
+
+    #[test]
+    fn an_entry_needs_no_right_to_read_its_directory_and_is_a_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = TestDir::new("unlisted");
+        // Reached, not read: a VMM sandboxed to one file in a directory has no more.
+        fs::set_permissions(&a.0, fs::Permissions::from_mode(0o300)).unwrap();
+        let shares = DynamicShares::new();
+        let added = shares.add("a", a.path(), false);
+        fs::set_permissions(&a.0, fs::Permissions::from_mode(0o700)).unwrap();
+        added.unwrap();
+        assert_eq!(
+            errno(shares.add("f", a.0.join("file").to_str().unwrap(), false)),
+            libc::ENOTDIR
+        );
     }
 
     #[test]
