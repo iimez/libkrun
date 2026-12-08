@@ -376,18 +376,32 @@ impl HostNodes for DynamicRootFs {
             return Ok(Some(PathBuf::new()));
         }
         let (share, inode) = self.route(inode)?;
-        let visible = self
-            .shares
-            .names
-            .read()
-            .unwrap()
-            .get(&share.name)
-            .is_some_and(|named| named.id == share.id);
-        if !visible {
+        if !self.visible(&share) {
             return Ok(None);
         }
         let path = with_fs!(share, fs => fs.host_path(inode))?;
         Ok(path.map(|path| PathBuf::from(OsStr::from_bytes(share.name.to_bytes())).join(path)))
+    }
+
+    fn entry_name(&self, inode: Inode) -> Option<CString> {
+        if inode == fuse::ROOT_ID {
+            return None;
+        }
+        let (share, _) = self.route(inode).ok()?;
+        self.visible(&share).then(|| share.name.clone())
+    }
+}
+
+impl DynamicRootFs {
+    /// Whether `share` is still the entry by its name: not removed, nor its name since given to
+    /// another.
+    fn visible(&self, share: &Share) -> bool {
+        self.shares
+            .names
+            .read()
+            .unwrap()
+            .get(&share.name)
+            .is_some_and(|named| named.id == share.id)
     }
 }
 
@@ -1334,6 +1348,63 @@ mod tests {
             errno(shares.add("m", missing.to_str().unwrap(), false)),
             libc::ENOENT
         );
+    }
+
+    #[test]
+    fn policies_see_the_entry_of_a_file_whose_names_were_removed() {
+        use std::sync::Mutex;
+
+        use crate::virtio::fs::policy::{Deferrals, FsPolicy, FsRequest, FsVerdict, PolicyFs};
+
+        type Seen = (Option<PathBuf>, Option<CString>);
+        struct Record(Mutex<Vec<Seen>>);
+
+        impl FsPolicy for Record {
+            fn check(&self, request: &FsRequest) -> FsVerdict {
+                let object = request.object();
+                let seen = (
+                    object.path().map(PathBuf::from),
+                    object.entry().map(CStr::to_owned),
+                );
+                self.0.lock().unwrap().push(seen);
+                FsVerdict::Allow
+            }
+        }
+
+        let (a, b) = (TestDir::new("entry-a"), TestDir::new("entry-b"));
+        let shares = DynamicShares::new();
+        shares.add("a", a.path(), false).unwrap();
+        shares.add("b", b.path(), false).unwrap();
+        let record = Arc::new(Record(Mutex::new(Vec::new())));
+        let fs = PolicyFs::new(
+            DynamicRootFs::new(passthrough::Config::default(), &shares),
+            record.clone(),
+            Arc::new(Deferrals::new().unwrap()),
+        );
+        fs.init(FsOptions::empty()).unwrap();
+        let lookup = |parent, name: &str| {
+            fs.lookup(ctx(), parent, &CString::new(name).unwrap())
+                .unwrap()
+                .inode
+        };
+        let open = |inode| fs.open(ctx(), inode, false, libc::O_RDONLY as u32);
+        let entry = |name: &str| Some(CString::new(name).unwrap());
+
+        let file_b = lookup(lookup(fuse::ROOT_ID, "b"), "file");
+        open(file_b).unwrap();
+        // Its one name gone on the host: no path, and still the entry's.
+        fs::remove_file(b.0.join("file")).unwrap();
+        open(file_b).unwrap();
+        fs.opendir(ctx(), fuse::ROOT_ID, 0).unwrap();
+        shares.remove("b").unwrap();
+        open(file_b).unwrap();
+
+        let seen = record.0.lock().unwrap();
+        assert_eq!(seen[0], (Some(PathBuf::from("b/file")), entry("b")));
+        assert_eq!(seen[1], (None, entry("b")));
+        // The root is no entry's, and an entry removed is no longer one.
+        assert_eq!(seen[2], (Some(PathBuf::new()), None));
+        assert_eq!(seen[3], (None, None));
     }
 
     #[test]
