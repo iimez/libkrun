@@ -255,6 +255,12 @@ pub(crate) trait HostNodes {
     /// The path of a node ID relative to the root of the share, as the host resolves its
     /// descriptor now, or `None` if it is no longer reachable from the root.
     fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>>;
+    /// The entry of a dynamic share that a node ID is in, by its name: known from the ID, so
+    /// also where the path isn't. `None` for a share of its own, the dynamic share's root, and
+    /// an entry since removed.
+    fn entry_name(&self, _inode: Inode) -> Option<CString> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +277,7 @@ pub struct FsObject<'a> {
     node: OnceCell<Option<HostNode>>,
     parent: OnceCell<Option<HostNode>>,
     path: OnceCell<Option<PathBuf>>,
+    entry: OnceCell<Option<CString>>,
 }
 
 impl<'a> FsObject<'a> {
@@ -281,6 +288,7 @@ impl<'a> FsObject<'a> {
             node: OnceCell::new(),
             parent: OnceCell::new(),
             path: OnceCell::new(),
+            entry: OnceCell::new(),
         }
     }
 
@@ -315,6 +323,19 @@ impl<'a> FsObject<'a> {
             Place::Node(_) => None,
             Place::Entry { name, .. } => Some(name),
         }
+    }
+
+    /// In a dynamic share, the name of the entry the object is in: where `path()` is known, its
+    /// first component, and also where it isn't, as for a file whose names were all removed.
+    /// For a name, its directory's entry, so `None` for a name in the root, an entry itself.
+    /// `None` too in a share of its own, and in an entry since removed.
+    pub fn entry(&self) -> Option<&CStr> {
+        self.entry
+            .get_or_init(|| match self.place {
+                Place::Node(inode) => self.nodes.entry_name(inode),
+                Place::Entry { parent, .. } => self.nodes.entry_name(parent),
+            })
+            .as_deref()
     }
 
     /// The path relative to the root of the share, with no leading `/`; the root itself is the
