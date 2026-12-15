@@ -25,7 +25,7 @@ use utils::worker_message::WorkerMessage;
 use crate::virtio::fs::filesystem::SecContext;
 
 use super::super::super::linux_errno::{
-    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ETXTBSY, linux_error,
+    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ETXTBSY, enoent, linux_error,
 };
 use super::super::bindings;
 use super::super::filesystem::{
@@ -58,6 +58,8 @@ struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
+    // The type of the file, as `S_IFMT` of its mode, for when no name reaches it any more.
+    kind: u32,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
     // Each guest process that maps a file keeps its own handle open, so the read-only handles of
@@ -1405,6 +1407,7 @@ impl FileSystem for PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
+                kind: u32::from(st.st_mode & libc::S_IFMT),
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 read_only_file: Mutex::new(Weak::new()),
@@ -1507,6 +1510,7 @@ impl FileSystem for PassthroughFs {
                     inode,
                     ino: st.st_ino,
                     dev: st.st_dev,
+                    kind: u32::from(st.st_mode & libc::S_IFMT),
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
                     read_only_file: Mutex::new(Weak::new()),
@@ -2934,34 +2938,65 @@ const HOST_CTX: Context = Context {
 };
 
 impl PassthroughFs {
-    /// Where the host says the file behind `inode` is now.
+    /// Where the host says the file behind `inode` is now, without opening it: as `root_stat`
+    /// says, an open of a directory is a read of its entries to a sandbox around the VMM, which
+    /// the share may not grant, and the root is a directory. The path is an attribute, read
+    /// through the file's `/.vol` path, or through the descriptor kept for a file the guest
+    /// removed while it was open.
     fn current_path(&self, inode: Inode) -> io::Result<PathBuf> {
-        // `O_EVTONLY` asks for no access to the contents, and `O_SYMLINK` opens a symlink itself.
-        let fd = match self.inode_to_handle(inode, true)? {
-            // SAFETY: duplicating a descriptor touches no memory; we check the result.
-            InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
-            // SAFETY: `path` is a valid C string; we check the result.
-            InodeHandle::Path(path) => unsafe {
-                libc::open(
-                    path.as_ptr(),
-                    libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            },
+        let mut buf = match self.inode_to_handle(inode, true)? {
+            InodeHandle::Fd(fd) => {
+                let mut buf = vec![0u8; libc::PATH_MAX as usize];
+                // SAFETY: F_GETPATH writes at most PATH_MAX bytes to `buf`; we check the result.
+                if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+                    return Err(linux_error(io::Error::last_os_error()));
+                }
+                buf
+            }
+            InodeHandle::Path(path) => full_path(&path)?,
         };
-        if fd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
-        }
-        // SAFETY: we just opened this fd.
-        let f = unsafe { File::from_raw_fd(fd) };
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH writes at most PATH_MAX bytes to `buf`; we check the result.
-        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
-        }
         let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         buf.truncate(len);
         Ok(PathBuf::from(OsString::from_vec(buf)))
     }
+}
+
+/// The full path of the file at `path`, not following a symlink, read as an attribute: no more
+/// than a stat() to a sandbox. NUL-terminated.
+fn full_path(path: &CStr) -> io::Result<Vec<u8>> {
+    // SAFETY: `attrlist` is plain old data, for which all zeroes is valid.
+    let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attrs.commonattr = libc::ATTR_CMN_FULLPATH;
+    // The buffer's length, then where the path is, then the path.
+    let head = std::mem::size_of::<u32>();
+    let reference = std::mem::size_of::<libc::attrreference_t>();
+    let mut buf = vec![0u8; head + reference + libc::PATH_MAX as usize];
+    // SAFETY: `path` is a valid C string, `attrs` a valid attribute list, and the kernel writes at
+    // most `buf.len()` bytes to `buf`; we check the result.
+    let res = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&mut attrs as *mut libc::attrlist).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if res < 0 {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    // SAFETY: the kernel wrote an `attrreference_t` after the length; it may be unaligned.
+    let at: libc::attrreference_t =
+        unsafe { std::ptr::read_unaligned(buf[head..].as_ptr().cast()) };
+    let bad = || linux_error(io::Error::from_raw_os_error(libc::EIO));
+    let start = head + usize::try_from(at.attr_dataoffset).map_err(|_| bad())?;
+    let end = start + at.attr_length as usize;
+    buf.get(start..end).map(<[u8]>::to_vec).ok_or_else(bad)
+}
+
+fn is_enoent(e: &io::Error) -> bool {
+    e.raw_os_error() == enoent().raw_os_error()
 }
 
 fn host_node(st: &bindings::stat64) -> HostNode {
@@ -2977,8 +3012,29 @@ fn host_node(st: &bindings::stat64) -> HostNode {
 impl HostNodes for PassthroughFs {
     fn host_node(&self, inode: Inode) -> io::Result<HostNode> {
         let ihandle = self.inode_to_handle(inode, true)?;
-        let st = istat(&HOST_CTX, self.cfg.ownership(), &ihandle, true)?;
-        Ok(host_node(&st))
+        match istat(&HOST_CTX, self.cfg.ownership(), &ihandle, true) {
+            Ok(st) => Ok(host_node(&st)),
+            // No name reaches the file any more, so its `/.vol` path doesn't either. It is still
+            // the file the ID stands for, with no links, as the Linux backend says of it through
+            // the descriptor it keeps.
+            Err(e) if is_enoent(&e) => {
+                let data = self
+                    .inodes
+                    .read()
+                    .unwrap()
+                    .get(&inode)
+                    .cloned()
+                    .ok_or_else(ebadf)?;
+                Ok(HostNode {
+                    dev: data.dev as u64,
+                    ino: data.ino,
+                    mnt_id: None,
+                    mode: data.kind,
+                    nlink: 0,
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn host_child(&self, parent: Inode, name: &CStr) -> io::Result<Option<HostNode>> {
@@ -2991,7 +3047,11 @@ impl HostNodes for PassthroughFs {
     }
 
     fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
-        let path = self.current_path(inode)?;
+        let path = match self.current_path(inode) {
+            Ok(path) => path,
+            Err(e) if is_enoent(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let root = self.current_path(fuse::ROOT_ID)?;
         // Asked after the path, so a file removed while it was read back isn't given one.
         if self.host_node(inode)?.nlink == 0 {
@@ -3385,5 +3445,60 @@ mod tests {
         let listed = fs.opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32);
         fs::set_permissions(&share.root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(listed.is_err(), "the root was listed");
+    }
+
+    #[test]
+    fn a_path_is_told_without_reading_the_root() {
+        let share = ShareBesideAFile::new("told");
+        // Search without read, as in `a_root_that_cannot_be_read_is_shared_and_walked`.
+        fs::set_permissions(&share.root, fs::Permissions::from_mode(0o311)).unwrap();
+        let fs = &share.fs;
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let inside = fs.lookup(CTX, sub, c"inside.txt").unwrap().inode;
+        let told = (fs.host_path(fuse::ROOT_ID), fs.host_path(inside));
+        fs::rename(
+            share.root.join("sub/inside.txt"),
+            share.root.join("sub/moved.txt"),
+        )
+        .unwrap();
+        let moved = fs.host_path(inside);
+        fs::set_permissions(&share.root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(told.0.unwrap(), Some(PathBuf::new()));
+        assert_eq!(told.1.unwrap(), Some(PathBuf::from("sub/inside.txt")));
+        assert_eq!(
+            moved.unwrap(),
+            Some(PathBuf::from("sub/moved.txt")),
+            "where it is now"
+        );
+    }
+
+    #[test]
+    fn a_file_replaced_on_the_host_is_still_known_by_its_identity() {
+        let share = ShareBesideAFile::new("replaced");
+        let fs = &share.fs;
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let inside = fs.lookup(CTX, sub, c"inside.txt").unwrap().inode;
+        let before = fs.host_node(inside).unwrap();
+        // Saved as an editor saves: a new file renamed over the old.
+        fs::write(share.root.join("sub/inside.txt.tmp"), b"new").unwrap();
+        fs::rename(
+            share.root.join("sub/inside.txt.tmp"),
+            share.root.join("sub/inside.txt"),
+        )
+        .unwrap();
+
+        let after = fs.host_node(inside).unwrap();
+        assert_eq!(
+            (
+                after.dev,
+                after.ino,
+                after.mode & u32::from(libc::S_IFMT),
+                after.nlink
+            ),
+            (before.dev, before.ino, u32::from(libc::S_IFREG), 0),
+            "the file the ID stands for, with no links"
+        );
+        assert_eq!(fs.host_path(inside).unwrap(), None, "no path leads to it");
     }
 }
