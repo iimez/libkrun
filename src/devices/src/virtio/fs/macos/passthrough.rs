@@ -3177,6 +3177,7 @@ mod tests {
     use super::*;
     use crate::virtio::fs::read_only::PassthroughFsRo;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
     const CTX: Context = Context {
@@ -3620,5 +3621,72 @@ mod tests {
         assert!(!share.root.join("taken").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
         assert!(share.root.join("sub").is_dir());
+    }
+
+    #[test]
+    fn a_symlink_is_never_gone_through() {
+        let share = ShareBesideAFile::new("through");
+        std::os::unix::fs::symlink(&share.base, share.root.join("abs")).unwrap();
+        std::os::unix::fs::symlink("..", share.root.join("up")).unwrap();
+        // Simplified semantics, so that a mode is set on the host's file and not in an xattr.
+        let cfg = Config {
+            root_dir: share.root.clone(),
+            semantics: PermissionSemantics::LinuxSimplified,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let ext = Extensions::default;
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        fs.symlink(CTX, c"..", sub, c"moved", ext()).unwrap();
+        fs.rename(CTX, sub, c"moved", fuse::ROOT_ID, c"moved", 0)
+            .unwrap();
+        assert_eq!(
+            fs::read_link(share.root.join("moved")).unwrap(),
+            Path::new("..")
+        );
+
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().mode();
+        let base_mode = mode_of(share.base.as_path());
+        for link in [c"abs", c"up", c"moved"] {
+            let inode = fs.lookup(CTX, fuse::ROOT_ID, link).unwrap().inode;
+            let through = |what: &str, r: io::Result<()>| assert!(r.is_err(), "{what} {link:?}");
+            through(
+                "a lookup through",
+                fs.lookup(CTX, inode, c"outside.txt").map(drop),
+            );
+            through(
+                "a create through",
+                fs.create(
+                    CTX,
+                    inode,
+                    c"made",
+                    0o644,
+                    false,
+                    libc::O_RDWR as u32,
+                    0,
+                    ext(),
+                )
+                .map(drop),
+            );
+            through(
+                "a mkdir through",
+                fs.mkdir(CTX, inode, c"made", 0o755, 0, ext()).map(drop),
+            );
+            through(
+                "an open of",
+                fs.open(CTX, inode, false, libc::O_RDONLY as u32).map(drop),
+            );
+            through(
+                "an opendir of",
+                fs.opendir(CTX, inode, libc::O_RDONLY as u32).map(drop),
+            );
+            let mut attr = fs.getattr(CTX, inode, None).unwrap().0;
+            attr.st_mode = 0o707;
+            let _ = fs.setattr(CTX, inode, attr, None, SetattrValid::MODE);
+        }
+        assert_eq!(mode_of(share.base.as_path()), base_mode, "a chmod through");
+        assert!(!share.base.join("made").exists());
+        assert_eq!(fs::read(&share.outside).unwrap(), b"host");
     }
 }
