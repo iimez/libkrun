@@ -553,7 +553,14 @@ fn set_host_stat(
 
     if let Some(mode) = mode {
         let res = match file {
-            InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), mode as u16) },
+            InodeHandle::Path(path) => unsafe {
+                libc::fchmodat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    mode as u16,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
             InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
         };
 
@@ -668,8 +675,15 @@ fn lstat(
         if !host {
             match ownership {
                 Ownership::Xattr => {
+                    let kind = st.st_mode & libc::S_IFMT;
                     let (uid, gid, mode) = get_xattr_lstat(c_path, st)?;
-                    stat_xattr_common(&mut st, uid, gid, mode)
+                    let mut st = stat_xattr_common(&mut st, uid, gid, mode)?;
+                    // A stored type stands for a file of another kind kept as a regular one; it never makes a symlink
+                    // another kind, so whatever goes by the type never goes through one.
+                    if kind == libc::S_IFLNK {
+                        st.st_mode = libc::S_IFLNK | (st.st_mode & !libc::S_IFMT);
+                    }
+                    Ok(st)
                 }
                 Ownership::Requester => {
                     st.st_uid = ctx.uid;
@@ -901,6 +915,10 @@ impl PassthroughFs {
             .get(&parent)
             .cloned()
             .ok_or_else(ebadf)?;
+        // A symlink is never a request's parent: its `/.vol` path leads to where it points.
+        if data.kind == u32::from(libc::S_IFLNK) {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
 
         let cstr = CString::new(format!(
             "/.vol/{}/{}/{}",
@@ -931,6 +949,17 @@ impl PassthroughFs {
         // `O_APPEND` flag.
         if writeback && flags & libc::O_APPEND != 0 {
             flags &= !libc::O_APPEND;
+        }
+
+        // Nor is one opened, which would open where it points.
+        let is_symlink = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .is_some_and(|data| data.kind == u32::from(libc::S_IFLNK));
+        if is_symlink {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP)));
         }
 
         let ihandle = self.inode_to_handle(inode, true)?;
@@ -1420,7 +1449,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 
     let tmp_mode = st.st_mode | libc::S_IWUSR;
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), tmp_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                tmp_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
     };
     if ret < 0 {
@@ -1432,7 +1468,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let secctx_ret = do_set_secctx(file, &secctx, options);
 
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), st.st_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                st.st_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
     };
     if ret < 0 {
@@ -3500,6 +3543,38 @@ mod tests {
         assert_eq!(
             get_xattr_fstat(fd.as_raw_fd(), st).unwrap(),
             (Some(1000), Some(1001), Some(0o644))
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_stored_type_never_makes_a_symlink_another_kind() {
+        let path = std::env::temp_dir().join(format!("krun-xattr-link-{}", std::process::id()));
+        std::os::unix::fs::symlink("/", &path).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let value = b"0:0:040755";
+        let res = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                XATTR_KEY.as_ptr().cast(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        assert_eq!(res, 0);
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let st = lstat(&ctx, Ownership::Xattr, &c_path, false).unwrap();
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(
+            st.st_mode & 0o7777,
+            0o755,
+            "the rest of the stored mode is kept"
         );
         std::fs::remove_file(&path).unwrap();
     }
