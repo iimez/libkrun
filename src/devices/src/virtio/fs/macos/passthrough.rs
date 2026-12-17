@@ -56,6 +56,8 @@ struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
+    // Never a request's parent nor opened: its `/.vol` path leads to where the symlink points.
+    is_symlink: bool,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
     // Each guest process that maps a file keeps its own handle open, so the read-only handles of
@@ -406,7 +408,14 @@ fn set_host_stat(
 
     if let Some(mode) = mode {
         let res = match file {
-            InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), mode as u16) },
+            InodeHandle::Path(path) => unsafe {
+                libc::fchmodat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    mode as u16,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
             InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
         };
 
@@ -756,6 +765,9 @@ impl PassthroughFs {
             .get(&parent)
             .cloned()
             .ok_or_else(ebadf)?;
+        if data.is_symlink {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
 
         let cstr = CString::new(format!(
             "/.vol/{}/{}/{}",
@@ -786,6 +798,16 @@ impl PassthroughFs {
         // `O_APPEND` flag.
         if writeback && flags & libc::O_APPEND != 0 {
             flags &= !libc::O_APPEND;
+        }
+
+        let is_symlink = self
+            .inodes
+            .read()
+            .unwrap()
+            .get(&inode)
+            .is_some_and(|data| data.is_symlink);
+        if is_symlink {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP)));
         }
 
         let ihandle = self.inode_to_handle(inode, true)?;
@@ -1274,7 +1296,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 
     let tmp_mode = st.st_mode | libc::S_IWUSR;
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), tmp_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                tmp_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
     };
     if ret < 0 {
@@ -1286,7 +1315,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let secctx_ret = do_set_secctx(file, &secctx, options);
 
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), st.st_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                st.st_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
     };
     if ret < 0 {
@@ -1430,6 +1466,7 @@ impl FileSystem for PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
+                is_symlink: false,
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 read_only_file: Mutex::new(Weak::new()),
@@ -1532,6 +1569,7 @@ impl FileSystem for PassthroughFs {
                     inode,
                     ino: st.st_ino,
                     dev: st.st_dev,
+                    is_symlink: st.st_mode & libc::S_IFMT == libc::S_IFLNK,
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
                     read_only_file: Mutex::new(Weak::new()),
