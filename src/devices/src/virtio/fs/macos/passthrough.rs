@@ -1014,11 +1014,13 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
-    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
+    /// A descriptor of the entry at `path`, as `name_to_path()` tells it. The directory itself
+    /// isn't opened: to a sandbox around the VMM that is a read of its entries, which a share
+    /// need not grant.
+    fn grab_unlinked_fd(&self, path: &CStr) -> io::Result<RawFd> {
         let fd = unsafe {
-            libc::openat(
-                parent_fd,
-                name.as_ptr(),
+            libc::open(
+                path.as_ptr(),
                 libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
@@ -1062,26 +1064,12 @@ impl PassthroughFs {
         name: &CStr,
         flags: libc::c_int,
     ) -> io::Result<()> {
-        check_name(name)?;
-        let ihandle = self.inode_to_handle(parent, true)?;
-
-        let (fd, close_fd) = match ihandle {
-            InodeHandle::Path(c_path) => unsafe {
-                (
-                    libc::open(c_path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC),
-                    true,
-                )
-            },
-            InodeHandle::Fd(fd) => (fd, false),
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let c_path = self.name_to_path(parent, name)?;
 
         // After unlinking this inode, we can't keep relying on getting a "/.vol/..." path
         // to operate on it. Before unlinking the inode, grab a file descriptor so we can
         // still operate on it. This one will be closed on "forget_one".
-        let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
+        let unlinked_fd = match self.grab_unlinked_fd(&c_path) {
             Ok(fd) => Some(fd),
             Err(err) => {
                 warn!(
@@ -1093,12 +1081,8 @@ impl PassthroughFs {
         };
 
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe { libc::unlinkat(fd, name.as_ptr(), flags) };
+        let res = unsafe { libc::unlinkat(libc::AT_FDCWD, c_path.as_ptr(), flags) };
         let err = io::Error::last_os_error();
-
-        if close_fd {
-            unsafe { libc::close(fd) };
-        }
 
         if res == 0 {
             if let Some(unlinked_fd) = unlinked_fd {
@@ -2130,22 +2114,7 @@ impl FileSystem for PassthroughFs {
             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
             == 0
         {
-            match self.inode_to_handle(newdir, true) {
-                Ok(InodeHandle::Path(newdir_cpath)) => {
-                    let newdir_fd = unsafe {
-                        libc::open(newdir_cpath.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    };
-                    if newdir_fd < 0 {
-                        None
-                    } else {
-                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok();
-                        unsafe { libc::close(newdir_fd) };
-                        grabbed
-                    }
-                }
-                Ok(InodeHandle::Fd(newdir_fd)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
-                Err(_) => None,
-            }
+            self.grab_unlinked_fd(&new_cpath).ok()
         } else {
             None
         };
@@ -3461,6 +3430,69 @@ mod tests {
         assert!(!share.root.join("taken").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
         assert!(share.root.join("sub").is_dir());
+    }
+
+    /// A directory whose entries can't be listed, as a sandbox around the VMM leaves the parent
+    /// of a file shared by name: entered and changed, not read.
+    #[test]
+    fn an_entry_is_removed_and_replaced_in_a_directory_that_cannot_be_read() {
+        let share = ShareBesideAFile::new("unreadable");
+        let fs = &share.fs;
+        let dir = share.root.join("sub");
+        for (name, text) in [("gone", "gone"), ("old", "old"), ("new", "new")] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        fs::create_dir(dir.join("empty")).unwrap();
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let [gone, old] = [c"gone", c"old"].map(|n| fs.lookup(CTX, sub, n).unwrap().inode);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        // Root reads any directory, and would prove nothing.
+        let unreadable = fs::read_dir(&dir).is_err();
+
+        let unlinked = fs.unlink(CTX, sub, c"gone");
+        let renamed = fs.rename(CTX, sub, c"new", sub, c"old", 0);
+        let rmdir = fs.rmdir(CTX, sub, c"empty");
+        // Both are still reached by the IDs the guest holds, as after an unlink of an open file.
+        let held = [gone, old].map(|i| fs.getattr(CTX, i, None).map(|a| a.0.st_size));
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unreadable, "run as a user other than root");
+        unlinked.unwrap();
+        renamed.unwrap();
+        rmdir.unwrap();
+        assert_eq!(held.map(Result::unwrap), [4, 3]);
+        assert!(!dir.join("gone").exists() && !dir.join("empty").exists());
+        assert_eq!(fs::read(dir.join("old")).unwrap(), b"new");
+    }
+
+    /// A save by rename over a file that was read before: the new file is told to a policy by the
+    /// name it has now, at once and by the same ID, and the one it replaced by none.
+    #[test]
+    fn a_file_renamed_over_one_that_was_read_is_told_by_its_new_name() {
+        let share = ShareBesideAFile::new("told");
+        let fs = &share.fs;
+        let dir = share.root.join("sub");
+        for (name, text) in [("f", "old"), ("f.tmp", "new")] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let [old, new] = [c"f", c"f.tmp"].map(|n| fs.lookup(CTX, sub, n).unwrap().inode);
+        for inode in [old, new] {
+            let h = fs.open(CTX, inode, false, libc::O_RDONLY as u32).unwrap();
+            fs.release(CTX, inode, 0, h.0.unwrap(), false, false, None)
+                .unwrap();
+        }
+        fs.rename(CTX, sub, c"f.tmp", sub, c"f", 0).unwrap();
+
+        let child = fs.host_child(sub, c"f").unwrap().unwrap();
+        let node = fs.host_node(new).unwrap();
+        assert_eq!((child.dev, child.ino), (node.dev, node.ino));
+        assert_eq!(
+            fs.host_path(new).unwrap(),
+            Some(PathBuf::from("sub/f")),
+            "the file moved"
+        );
+        assert_eq!(fs.host_path(old).unwrap(), None, "the file replaced");
     }
 
     #[test]
