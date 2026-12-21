@@ -16,8 +16,6 @@ mod inode_alloc;
 #[allow(dead_code)]
 mod multikey;
 mod null_fs;
-// Windows has the policy types, for the API, but doesn't check requests against them yet.
-#[cfg_attr(not(unix), allow(dead_code))]
 mod policy;
 mod read_only;
 mod server;

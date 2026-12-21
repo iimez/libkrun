@@ -21,7 +21,6 @@ use super::descriptor_utils::{Reader, Writer};
 use super::dynamic_root::DynamicRootFs;
 use super::null_fs::NullFs;
 use super::passthrough::PassthroughFs;
-#[cfg(unix)]
 use super::policy::PolicyFs;
 use super::policy::{Deferrals, DeferredRequest};
 use super::read_only::PassthroughFsRo;
@@ -40,9 +39,7 @@ pub(super) enum FsServer {
     Dynamic(Server<AugmentFs<DynamicRootFs>>),
     #[cfg(unix)]
     CheckedDynamic(Server<AugmentFs<PolicyFs<DynamicRootFs>>>),
-    #[cfg(unix)]
     CheckedReadWrite(Server<AugmentFs<PolicyFs<PassthroughFs>>>),
-    #[cfg(unix)]
     CheckedReadOnly(Server<AugmentFs<PolicyFs<PassthroughFsRo>>>),
 }
 
@@ -77,9 +74,7 @@ impl FsServer {
             Dynamic,
             #[cfg(unix)]
             CheckedDynamic,
-            #[cfg(unix)]
             CheckedReadWrite,
-            #[cfg(unix)]
             CheckedReadOnly,
         )
     }

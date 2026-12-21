@@ -51,7 +51,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileBasicInfo,
     FileEndOfFileInfo, FindClose, FindFirstFileW, GetDiskFreeSpaceExW, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, GetVolumePathNameW, SetFileInformationByHandle,
-    VOLUME_NAME_NONE, WIN32_FIND_DATAW,
+    VOLUME_NAME_NONE, VOLUME_NAME_NT, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -68,6 +68,7 @@ use super::super::super::linux_errno::{linux_errno_raw, linux_error};
 use super::super::filesystem::*;
 use super::super::fuse;
 use super::super::multikey::MultikeyBTreeMap;
+use super::super::policy::{HostNode, HostNodes};
 use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
 
 // Every Linux xattr except `security.capability`, packed as `[name_len: u8]
@@ -4042,6 +4043,170 @@ impl FileSystem for PassthroughFs {
         }
 
         Ok(())
+    }
+}
+
+/// Who the host itself is, for a policy that asks after a file's mode: the stored owner and mode
+/// as they are, not as a guest user would be shown them.
+const HOST_CTX: Context = Context {
+    uid: 0,
+    gid: 0,
+    pid: 0,
+};
+
+impl PassthroughFs {
+    /// `info` as the policy sees a host file: its volume and file ID, its type and stored
+    /// permission bits, and its links.
+    fn host_node_of(&self, info: &FileInfo, volume_serial: u32, stored: OverrideStat) -> HostNode {
+        let st = build_stat64(
+            &HOST_CTX,
+            PermissionSemantics::LinuxComplete,
+            None,
+            info,
+            0,
+            None,
+            Some(stored),
+        );
+        HostNode {
+            dev: volume_serial as u64,
+            ino: info.FileId as u64,
+            mnt_id: None,
+            mode: st.st_mode,
+            nlink: info.NumberOfLinks as u64,
+        }
+    }
+
+    /// `path`'s attributes, stored owner and mode, and volume, never what a reparse point leads
+    /// to; `None` if there's no such file. `volume_serial` is the volume to take unless the
+    /// entry has to be opened to learn it.
+    fn host_info(
+        path: &Path,
+        volume_serial: Option<u32>,
+    ) -> io::Result<Option<(FileInfo, OverrideStat, u32)>> {
+        if let Some(volume_serial) = volume_serial {
+            match query_by_name(path) {
+                Ok(Some((info, stored))) => {
+                    return Ok(Some((info, stored.unwrap_or_default(), volume_serial)));
+                }
+                // The file system can't answer by name: open the entry instead.
+                Ok(None) => {}
+                Err(e) if is_missing(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        let flags = OpenFlags {
+            desired_access: FILE_READ_ATTRIBUTES,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        };
+        let handle = match open_handle(path, &flags) {
+            Ok(handle) => HandleGuard(handle),
+            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let info = get_file_info_by_handle_compat(handle.as_raw())?;
+        let volume_serial = get_volume_serial_by_handle(handle.as_raw())?;
+        Ok(Some((info, OverrideStat::default(), volume_serial)))
+    }
+}
+
+/// Where `handle` is now, as the host resolves it: its NT path, normalized to the case the file
+/// system keeps. `None` if no name reaches it.
+fn final_path(handle: HANDLE) -> io::Result<Option<PathBuf>> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open, and the call writes at most `buf.len()` units to `buf`.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NT,
+            )
+        } as usize;
+        if n == 0 {
+            let e = io::Error::last_os_error();
+            return if is_missing(&e) { Ok(None) } else { Err(e) };
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(Some(PathBuf::from(OsString::from_wide(&buf))));
+        }
+        // Too short: `n` is the length it needs, with the NUL.
+        buf.resize(n, 0);
+    }
+}
+
+impl PassthroughFs {
+    /// The entry of `data` itself, as the server reaches it, opened to read its attributes.
+    fn open_host_node(&self, data: &InodeData) -> io::Result<HandleGuard> {
+        let flags = OpenFlags {
+            desired_access: FILE_READ_ATTRIBUTES,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        };
+        Ok(HandleGuard(self.open_inode(data, &flags)?))
+    }
+}
+
+impl HostNodes for PassthroughFs {
+    fn host_node(&self, inode: Inode) -> io::Result<HostNode> {
+        let data = self.inode_data(inode)?;
+        let missing = HostNode {
+            dev: data.volume_serial as u64,
+            ino: data.file_index,
+            mnt_id: None,
+            mode: 0,
+            nlink: 0,
+        };
+        // No name reaches the file any more. It is still the file the ID stands for, with no
+        // links, as the Linux backend says of it through the descriptor it keeps.
+        let handle = match self.open_host_node(&data) {
+            Ok(handle) => handle,
+            Err(e) if is_missing(&e) => return Ok(missing),
+            Err(e) => return Err(win_err_to_linux(e)),
+        };
+        let info = get_file_info_by_handle_compat(handle.as_raw()).map_err(win_err_to_linux)?;
+        if info.FileId as u64 != data.file_index {
+            return Ok(missing);
+        }
+        let stored = data.override_stat(info.ChangeTime, || self.read_metadata(&data));
+        Ok(self.host_node_of(&info, data.volume_serial, stored))
+    }
+
+    fn host_child(&self, parent: Inode, name: &CStr) -> io::Result<Option<HostNode>> {
+        let parent_data = self.parent_data(parent)?;
+        let path = child_path(parent_data.get_path().as_path(), name)?;
+        // A child of a junction or volume mount point may be on another volume.
+        let volume = (!parent_data.is_mount_point).then_some(parent_data.volume_serial);
+        Ok(Self::host_info(&path, volume)
+            .map_err(win_err_to_linux)?
+            .map(|(info, stored, volume_serial)| self.host_node_of(&info, volume_serial, stored)))
+    }
+
+    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+        let data = self.inode_data(inode)?;
+        let handle = match self.open_host_node(&data) {
+            Ok(handle) => handle,
+            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) => return Err(win_err_to_linux(e)),
+        };
+        let Some(path) = final_path(handle.as_raw()).map_err(win_err_to_linux)? else {
+            return Ok(None);
+        };
+        let root = *self.root_handle.read().unwrap();
+        let Some(root) = final_path(root).map_err(win_err_to_linux)? else {
+            return Ok(None);
+        };
+        // Asked after the path, so a file removed while it was read back isn't given one.
+        if get_file_info_by_handle_compat(handle.as_raw())
+            .map_err(win_err_to_linux)?
+            .NumberOfLinks
+            == 0
+        {
+            return Ok(None);
+        }
+        Ok(path.strip_prefix(&root).ok().map(Path::to_path_buf))
     }
 }
 

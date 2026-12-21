@@ -928,25 +928,11 @@ impl FsDevice<'_> {
     /// [`CachePolicy::Never`] to avoid that. On a device made by
     /// [`new_dynamic`](Self::new_dynamic), paths start with the name of the entry, and a file
     /// under an entry that was removed has no path. A NullFs device has no host files and
-    /// returns `ConfigurationError::InvalidArg`. Returns `ConfigurationError::Internal` on
-    /// Windows.
+    /// returns `ConfigurationError::InvalidArg`.
     pub fn set_policy(&mut self, policy: Arc<dyn FsPolicy>) -> Result<(), ConfigurationError> {
-        #[cfg(unix)]
-        {
-            self.inner.lock().unwrap().set_policy(policy).map_err(|_| {
-                ConfigurationError::invalid_arg(
-                    "policy",
-                    "the device has no host directory to check",
-                )
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = policy;
-            Err(ConfigurationError::Internal(
-                "virtio-fs policies are not supported on this host".into(),
-            ))
-        }
+        self.inner.lock().unwrap().set_policy(policy).map_err(|_| {
+            ConfigurationError::invalid_arg("policy", "the device has no host directory to check")
+        })
     }
 }
 

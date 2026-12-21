@@ -983,11 +983,14 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle> + HostNodes> FileSystem for P
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::ffi::CString;
     use std::fs::{self, File};
+    #[cfg(unix)]
     use std::os::unix::fs::{FileExt, MetadataExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -997,6 +1000,59 @@ mod tests {
 
     // Distinct from anything the passthrough returns, so a refusal is told apart.
     const REFUSED: i32 = 125;
+
+    // What the guest sends, Linux's whatever the host.
+    const O_RDONLY: i32 = 0;
+    const O_WRONLY: i32 = 1;
+    const O_RDWR: i32 = 2;
+    const O_ACCMODE: i32 = 3;
+    const S_IFIFO: u32 = 0o010000;
+    const EROFS: i32 = 30;
+
+    /// The host's identity of the file at `path`, not following a symlink.
+    #[cfg(unix)]
+    fn identity_at(path: &Path) -> (u64, u64) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// The host's identity of the file at `path`, not following a symlink: its volume and
+    /// file index.
+    #[cfg(windows)]
+    fn identity_at(path: &Path) -> (u64, u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetFileInformationByHandle,
+        };
+        let f = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        let mut info = mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: the handle is open for the call, which writes one structure into `info`.
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the call succeeded and filled it in.
+        let info = unsafe { info.assume_init() };
+        (
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        )
+    }
+
+    /// A symlink to `target` at `link`, if this host lets the test make one: Windows asks for a
+    /// privilege or Developer Mode.
+    fn symlink(target: &str, link: &Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link).is_ok();
+    }
 
     type Rule = Box<dyn Fn(&FsRequest) -> FsVerdict + Send + Sync>;
 
@@ -1027,7 +1083,7 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("dir")).unwrap();
             fs::write(dir.join("file"), b"contents").unwrap();
-            std::os::unix::fs::symlink("file", dir.join("symlink")).unwrap();
+            symlink("file", dir.join("symlink").as_path());
             let cfg = passthrough::Config {
                 root_dir: dir.to_path_buf(),
                 ..Default::default()
@@ -1074,7 +1130,7 @@ mod tests {
                     &name,
                     0o644,
                     false,
-                    libc::O_WRONLY as u32,
+                    O_WRONLY as u32,
                     0,
                     Extensions::default(),
                 )
@@ -1095,14 +1151,21 @@ mod tests {
     }
 
     fn ctx() -> Context {
+        #[cfg(unix)]
         // SAFETY: these calls can't fail and touch no memory.
-        unsafe {
+        return unsafe {
             Context {
                 uid: libc::getuid(),
                 gid: libc::getgid(),
                 pid: 0,
             }
-        }
+        };
+        #[cfg(windows)]
+        return Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
     }
 
     fn refused(result: io::Result<impl Sized>) -> bool {
@@ -1124,11 +1187,15 @@ mod tests {
     impl ZeroCopyReader for Data<'_> {
         fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
             let n = count.min(self.0.len());
+            #[cfg(unix)]
             let written = f.write_at(&self.0[..n], off)?;
+            #[cfg(windows)]
+            let written = f.seek_write(&self.0[..n], off)?;
             self.0 = &self.0[written..];
             Ok(written)
         }
 
+        #[cfg(unix)]
         fn append_to(&mut self, f: &File, count: usize) -> io::Result<usize> {
             let end = f.metadata()?.len();
             self.read_to(f, count, end)
@@ -1141,16 +1208,16 @@ mod tests {
         let file = share.inode("file");
         let ext = Extensions::default;
         match op {
-            FsOp::Open => share.open("file", libc::O_RDONLY).map(drop),
+            FsOp::Open => share.open("file", O_RDONLY).map(drop),
             FsOp::Opendir => share
                 .fs
-                .opendir(c, share.inode("dir"), libc::O_RDONLY as u32)
+                .opendir(c, share.inode("dir"), O_RDONLY as u32)
                 .map(drop),
             FsOp::Create => share.create("new"),
             FsOp::Mkdir => share.fs.mkdir(c, root, c"new", 0o755, 0, ext()).map(drop),
             FsOp::Mknod => share
                 .fs
-                .mknod(c, root, c"fifo", (libc::S_IFIFO | 0o644) as _, 0, 0, ext())
+                .mknod(c, root, c"fifo", (S_IFIFO | 0o644) as _, 0, 0, ext())
                 .map(drop),
             FsOp::Symlink => share.fs.symlink(c, c"file", root, c"new", ext()).map(drop),
             FsOp::Link => share.fs.link(c, file, root, c"new").map(drop),
@@ -1247,17 +1314,15 @@ mod tests {
             ));
             FsVerdict::Allow
         });
-        let file = fs::metadata(share.dir.join("file")).unwrap();
-        let root = fs::metadata(&share.dir).unwrap();
-        let file_id = Some((file.dev(), file.ino()));
-        let root_id = Some((root.dev(), root.ino()));
+        let file_id = Some(identity_at(&share.dir.join("file")));
+        let root_id = Some(identity_at(&share.dir));
 
-        share.open("file", libc::O_RDWR).unwrap();
+        share.open("file", O_RDWR).unwrap();
         share.create("new").unwrap();
         share.rename("new", "file").unwrap();
         share
             .fs
-            .opendir(ctx(), fuse::ROOT_ID, libc::O_RDONLY as u32)
+            .opendir(ctx(), fuse::ROOT_ID, O_RDONLY as u32)
             .unwrap();
 
         let seen = seen.read().unwrap();
@@ -1266,7 +1331,7 @@ mod tests {
             seen[0],
             (
                 FsOp::Open,
-                libc::O_RDWR as u32,
+                O_RDWR as u32,
                 Some("file".into()),
                 None,
                 file_id,
@@ -1303,16 +1368,13 @@ mod tests {
         let file = share.inode("file");
         let dir = share.inode("dir");
         fs::rename(share.dir.join("file"), share.dir.join("dir/moved")).unwrap();
-        share
-            .fs
-            .open(ctx(), file, false, libc::O_RDONLY as u32)
-            .unwrap();
+        share.fs.open(ctx(), file, false, O_RDONLY as u32).unwrap();
         share
             .fs
             .mkdir(ctx(), dir, c"sub", 0o755, 0, Extensions::default())
             .unwrap();
         fs::remove_file(share.dir.join("dir/moved")).unwrap();
-        let _ = share.fs.open(ctx(), file, false, libc::O_RDONLY as u32);
+        let _ = share.fs.open(ctx(), file, false, O_RDONLY as u32);
         assert_eq!(
             *paths.read().unwrap(),
             [Some("dir/moved".into()), Some("dir/sub".into()), None]
@@ -1338,11 +1400,8 @@ mod tests {
         let file = share.inode("file");
         let real = share.inode("real (deleted)");
         fs::remove_file(share.dir.join("file")).unwrap();
-        let _ = share.fs.open(ctx(), file, false, libc::O_RDONLY as u32);
-        share
-            .fs
-            .open(ctx(), real, false, libc::O_RDONLY as u32)
-            .unwrap();
+        let _ = share.fs.open(ctx(), file, false, O_RDONLY as u32);
+        share.fs.open(ctx(), real, false, O_RDONLY as u32).unwrap();
         assert_eq!(
             *paths.read().unwrap(),
             [None, Some("real (deleted)".into())]
@@ -1357,15 +1416,14 @@ mod tests {
         assert_eq!(entry.attr.st_size, 8);
         share.fs.getattr(ctx(), entry.inode, None).unwrap();
         share.fs.statfs(ctx(), entry.inode).unwrap();
-        assert!(refused(share.open("file", libc::O_RDONLY)));
+        assert!(refused(share.open("file", O_RDONLY)));
     }
 
     #[test]
     fn hard_links_of_a_protected_file_are_the_same_file() {
         let share = Share::new("links");
         fs::hard_link(share.dir.join("file"), share.dir.join("alias")).unwrap();
-        let meta = fs::metadata(share.dir.join("file")).unwrap();
-        let protected = (meta.dev(), meta.ino());
+        let protected = identity_at(&share.dir.join("file"));
         share.rule(move |request| {
             let objects = [Some(request.object()), request.target()];
             if objects
@@ -1378,7 +1436,7 @@ mod tests {
             FsVerdict::Allow
         });
 
-        assert!(refused(share.open("alias", libc::O_RDWR)));
+        assert!(refused(share.open("alias", O_RDWR)));
         let alias = share.inode("alias");
         assert!(refused(share.fs.link(
             ctx(),
@@ -1395,8 +1453,7 @@ mod tests {
     #[test]
     fn readdirplus_doesnt_get_around_the_policy() {
         let share = Share::new("readdirplus");
-        let meta = fs::metadata(share.dir.join("file")).unwrap();
-        let protected = (meta.dev(), meta.ino());
+        let protected = identity_at(&share.dir.join("file"));
         share.rule(move |request| {
             if request.op() == FsOp::Open
                 && request.object().node().map(identity) == Some(protected)
@@ -1408,7 +1465,7 @@ mod tests {
 
         let (handle, _) = share
             .fs
-            .opendir(ctx(), fuse::ROOT_ID, libc::O_RDONLY as u32)
+            .opendir(ctx(), fuse::ROOT_ID, O_RDONLY as u32)
             .unwrap();
         let mut entries = Vec::new();
         share
@@ -1427,11 +1484,11 @@ mod tests {
             .unwrap();
         let inode_of = |name: &[u8]| entries.iter().find(|(n, _)| n == name).unwrap().1;
 
-        let open = |inode| share.fs.open(ctx(), inode, false, libc::O_RDONLY as u32);
+        let open = |inode| share.fs.open(ctx(), inode, false, O_RDONLY as u32);
         assert!(refused(open(inode_of(b"file"))));
         share
             .fs
-            .opendir(ctx(), inode_of(b"dir"), libc::O_RDONLY as u32)
+            .opendir(ctx(), inode_of(b"dir"), O_RDONLY as u32)
             .unwrap();
     }
 
@@ -1442,17 +1499,17 @@ mod tests {
         let flag = read_only.clone();
         share.rule(move |request| {
             let writes = match request.op() {
-                FsOp::Open => request.flags() & libc::O_ACCMODE as u32 != libc::O_RDONLY as u32,
+                FsOp::Open => request.flags() & O_ACCMODE as u32 != O_RDONLY as u32,
                 FsOp::Opendir | FsOp::Readlink | FsOp::Getxattr | FsOp::Listxattr => false,
                 _ => true,
             };
             if writes && flag.load(Ordering::Relaxed) {
-                return FsVerdict::Deny(libc::EROFS);
+                return FsVerdict::Deny(EROFS);
             }
             FsVerdict::Allow
         });
         fn erofs(result: io::Result<impl Sized>) -> bool {
-            matches!(result, Err(e) if e.raw_os_error() == Some(libc::EROFS))
+            matches!(result, Err(e) if e.raw_os_error() == Some(EROFS))
         }
         let file = share.inode("file");
         let write = |handle, data: &[u8]| {
@@ -1470,18 +1527,18 @@ mod tests {
             )
         };
 
-        let before = share.open("file", libc::O_WRONLY).unwrap();
+        let before = share.open("file", O_WRONLY).unwrap();
         read_only.store(true, Ordering::Relaxed);
-        assert!(erofs(share.open("file", libc::O_WRONLY)));
+        assert!(erofs(share.open("file", O_WRONLY)));
         assert!(erofs(share.create("new")));
         assert!(erofs(share.rename("file", "new")));
-        share.open("file", libc::O_RDONLY).unwrap();
+        share.open("file", O_RDONLY).unwrap();
         // A handle opened before keeps the access it was opened with.
         write(before, b"CONTENTS").unwrap();
         assert_eq!(fs::read(share.dir.join("file")).unwrap(), b"CONTENTS");
 
         read_only.store(false, Ordering::Relaxed);
-        let after = share.open("file", libc::O_WRONLY).unwrap();
+        let after = share.open("file", O_WRONLY).unwrap();
         write(after, b"c").unwrap();
         share.create("new").unwrap();
     }
@@ -1494,7 +1551,7 @@ mod tests {
         let file = share.inode("file");
         let err = share
             .fs
-            .open(ctx(), file, false, libc::O_RDONLY as u32)
+            .open(ctx(), file, false, O_RDONLY as u32)
             .map(drop)
             .unwrap_err();
         assert!(err.get_ref().is_none(), "held: {err}");
@@ -1530,16 +1587,16 @@ mod tests {
         };
         let again = |request: DeferredRequest| share.deferrals.check_again(Some(request));
 
-        let first = create(fuse::ROOT_ID, c"new", libc::O_WRONLY);
+        let first = create(fuse::ROOT_ID, c"new", O_WRONLY);
         again(first);
-        let same = create(fuse::ROOT_ID, c"new", libc::O_WRONLY);
+        let same = create(fuse::ROOT_ID, c"new", O_WRONLY);
         again(same);
-        let renamed = create(fuse::ROOT_ID, c"other", libc::O_WRONLY);
+        let renamed = create(fuse::ROOT_ID, c"other", O_WRONLY);
         again(renamed);
-        let moved = create(dir, c"other", libc::O_WRONLY);
+        let moved = create(dir, c"other", O_WRONLY);
         again(moved);
-        let reflagged = create(dir, c"other", libc::O_RDWR);
-        let fresh = create(dir, c"other", libc::O_RDWR);
+        let reflagged = create(dir, c"other", O_RDWR);
+        let fresh = create(dir, c"other", O_RDWR);
 
         let ids = ids.read().unwrap();
         assert_eq!(ids[0], ids[1], "the same request got a new id");

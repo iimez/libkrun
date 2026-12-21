@@ -12,7 +12,6 @@
 use crossbeam_channel::Sender;
 use std::ffi::CStr;
 use std::io;
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +26,6 @@ use super::filesystem::{
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
 use super::passthrough::{self, PassthroughFs};
-#[cfg(unix)]
 use super::policy::{HostNode, HostNodes};
 #[cfg(target_os = "windows")]
 use super::windows::fs_utils;
@@ -69,7 +67,6 @@ impl PassthroughFsRo {
     }
 }
 
-#[cfg(unix)]
 impl HostNodes for PassthroughFsRo {
     fn host_node(&self, inode: Inode) -> io::Result<HostNode> {
         self.inner.host_node(inode)
