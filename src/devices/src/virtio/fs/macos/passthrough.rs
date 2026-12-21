@@ -3590,7 +3590,7 @@ mod tests {
             fs::write(root.join("sub").join("inside.txt"), b"shared").unwrap();
             fs::write(&outside, b"host").unwrap();
             let cfg = Config {
-                root_dir: root.to_str().unwrap().to_string(),
+                root_dir: root.to_path_buf(),
                 ..Default::default()
             };
             let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
@@ -3769,7 +3769,7 @@ mod tests {
         std::os::unix::fs::symlink("..", share.root.join("up")).unwrap();
         // Simplified semantics, so that a mode is set on the host's file and not in an xattr.
         let cfg = Config {
-            root_dir: share.root.to_str().unwrap().to_string(),
+            root_dir: share.root.clone(),
             semantics: PermissionSemantics::LinuxSimplified,
             ..Default::default()
         };
@@ -3835,7 +3835,7 @@ mod tests {
         // sandbox that grants the VMM one file in a directory and not the directory's entries.
         fs::set_permissions(&share.root, fs::Permissions::from_mode(0o311)).unwrap();
         let cfg = Config {
-            root_dir: share.root.to_str().unwrap().to_string(),
+            root_dir: share.root.clone(),
             ..Default::default()
         };
         let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
