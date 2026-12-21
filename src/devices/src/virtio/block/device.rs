@@ -284,6 +284,13 @@ impl Block {
         parallel_reads: bool,
         read_pool_size: Option<NonZeroUsize>,
     ) -> io::Result<Block> {
+        // A read-only disk has nothing to write back, and Windows refuses to flush a file opened
+        // without write access, which would fail every flush and the sync on drop.
+        let cache_type = if is_disk_read_only {
+            CacheType::Unsafe
+        } else {
+            cache_type
+        };
         let disk_image = OpenOptions::new()
             .read(true)
             .write(!is_disk_read_only)
@@ -530,6 +537,31 @@ mod tests {
             &image_id,
             &long_id.as_bytes()[..VIRTIO_BLK_ID_BYTES as usize]
         );
+    }
+
+    #[test]
+    fn a_read_only_disk_is_never_written_back() {
+        let file = tempfile::NamedTempFile::new().expect("create backing file");
+        file.as_file()
+            .set_len(SECTOR_SIZE)
+            .expect("size backing file");
+        let block = |read_only| {
+            Block::new(
+                "disk".into(),
+                None,
+                CacheType::Writeback,
+                file.path().to_path_buf(),
+                DiskFormat::Raw,
+                read_only,
+                false,
+                SyncMode::Full,
+                false,
+                None,
+            )
+            .expect("open the disk")
+        };
+        assert_eq!(block(true).cache_type, CacheType::Unsafe);
+        assert_eq!(block(false).cache_type, CacheType::Writeback);
     }
 
     #[test]
