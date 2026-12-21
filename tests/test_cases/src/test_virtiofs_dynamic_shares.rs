@@ -19,8 +19,9 @@ const SECOND: &str = "in the second share";
 #[host]
 mod host {
     use super::*;
+    use krun::DeviceManager;
     #[cfg(feature = "dynamic-linking")]
-    use krun::{DeviceManager, ffi::Symbol};
+    use krun::ffier::Symbol;
 
     use std::fs;
     use std::io::{Read, Write};
@@ -35,9 +36,7 @@ mod host {
         let (mut control, _) = listener.accept().unwrap();
         // The guest has opened a file in the first share.
         control.read_exact(&mut [0]).unwrap();
-        shares
-            .add_read_only("second", second.to_str().unwrap())
-            .unwrap();
+        shares.add_read_only("second", &second).unwrap();
         control.write_all(&[1]).unwrap();
         // The guest has tried to move files between the shares.
         control.read_exact(&mut [0]).unwrap();
@@ -74,7 +73,7 @@ mod host {
                 .dynamic_shares()
                 .map_err(|e| anyhow::anyhow!("dynamic_shares: {e:?}"))?;
             shares
-                .add("first", first.to_str().unwrap())
+                .add("first", &first)
                 .map_err(|e| anyhow::anyhow!("add: {e:?}"))?;
 
             let control_sock = test_setup.tmp_dir.join("control.sock");
@@ -91,21 +90,23 @@ mod host {
 
             let mut vsock = krun::VsockDevice::new(3, krun::TsiFlags::empty())
                 .map_err(|e| anyhow::anyhow!("VsockDevice: {e:?}"))?;
-            vsock.add_unix_port(CONTROL_PORT, control_sock.to_str().unwrap(), false);
+            vsock.add_unix_port(CONTROL_PORT, &control_sock, false);
             devices.add(vsock);
 
-            let vmm = krun::VmmBuilder::new()
+            let mut builder = krun::VmmBuilder::new();
+            builder
                 .vcpus(1)
                 .map_err(|e| anyhow::anyhow!("vcpus: {e:?}"))?
                 .ram_mib(512)
                 .map_err(|e| anyhow::anyhow!("ram_mib: {e:?}"))?
                 .payload(payload)
-                .devices(devices)
+                .devices(devices);
+            let vmm = builder
                 .build()
                 .map_err(|e| anyhow::anyhow!("build: {e:?}"))?;
 
-            vmm.run();
-            unreachable!()
+            let error = vmm.run_and_exit().unwrap_err();
+            Err(anyhow::anyhow!("Vmm::run_and_exit: {error}"))
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, test_setup: TestSetup) -> TestOutcome {
