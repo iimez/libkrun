@@ -24,10 +24,10 @@ mod host {
     use super::*;
     use krun::DeviceManager;
 
+    use crate::unix_net::UnixListener;
     use std::collections::HashMap;
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};

@@ -125,20 +125,26 @@ use test_vsock_unix_half_close::TestVsockUnixHalfClose;
 mod test_vsock_unix_slow_reader;
 #[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_vsock_unix_slow_reader::TestVsockUnixSlowReader;
-#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 mod test_virtiofs_dynamic_shares;
-#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 use test_virtiofs_dynamic_shares::TestVirtiofsDynamicShares;
 
 // FsDevice::set_policy() has no C API, so this test needs libkrun linked as a Rust crate.
 #[cfg(all(
-    unix,
+    any(unix, all(windows, feature = "static-linking")),
     any(feature = "host", target_os = "linux"),
     not(feature = "dynamic-linking")
 ))]
 mod test_virtiofs_policy;
 #[cfg(all(
-    unix,
+    any(unix, all(windows, feature = "static-linking")),
     any(feature = "host", target_os = "linux"),
     not(feature = "dynamic-linking")
 ))]
@@ -146,13 +152,13 @@ use test_virtiofs_policy::TestVirtiofsPolicy;
 
 // The policy has no C API either.
 #[cfg(all(
-    unix,
+    any(unix, all(windows, feature = "static-linking")),
     any(feature = "host", target_os = "linux"),
     not(feature = "dynamic-linking")
 ))]
 mod test_virtiofs_deferred;
 #[cfg(all(
-    unix,
+    any(unix, all(windows, feature = "static-linking")),
     any(feature = "host", target_os = "linux"),
     not(feature = "dynamic-linking")
 ))]
@@ -371,6 +377,21 @@ fn portable_test_cases() -> Vec<TestCase> {
         TestCase::new("virtiofs-host-changes", Box::new(TestVirtiofsHostChanges)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "virtiofs-dynamic-shares",
+            Box::new(TestVirtiofsDynamicShares),
+        ),
+        #[cfg(all(
+            any(feature = "host", target_os = "linux"),
+            not(feature = "dynamic-linking")
+        ))]
+        TestCase::new("virtiofs-policy", Box::new(TestVirtiofsPolicy)),
+        #[cfg(all(
+            any(feature = "host", target_os = "linux"),
+            not(feature = "dynamic-linking")
+        ))]
+        TestCase::new("virtiofs-deferred", Box::new(TestVirtiofsDeferred)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-root-ro", Box::new(TestVirtiofsRootRo)),
         #[cfg(any(feature = "host", target_os = "linux", windows))]
@@ -791,23 +812,6 @@ fn unix_test_cases() -> Vec<TestCase> {
         ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-append", Box::new(TestVirtiofsAppend)),
-        #[cfg(all(unix, any(feature = "host", target_os = "linux")))]
-        TestCase::new(
-            "virtiofs-dynamic-shares",
-            Box::new(TestVirtiofsDynamicShares),
-        ),
-        #[cfg(all(
-            unix,
-            any(feature = "host", target_os = "linux"),
-            not(feature = "dynamic-linking")
-        ))]
-        TestCase::new("virtiofs-policy", Box::new(TestVirtiofsPolicy)),
-        #[cfg(all(
-            unix,
-            any(feature = "host", target_os = "linux"),
-            not(feature = "dynamic-linking")
-        ))]
-        TestCase::new("virtiofs-deferred", Box::new(TestVirtiofsDeferred)),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         TestCase::new("virtio-pci", Box::new(TestVirtioPci)),
         #[cfg(target_os = "linux")]

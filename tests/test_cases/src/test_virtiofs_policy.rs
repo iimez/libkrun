@@ -25,14 +25,15 @@ mod host {
 
     use std::fs;
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use crate::common::{build_init_config, setup_standard_devices};
+    use crate::unix_net::UnixListener;
     use crate::{Test, TestOutcome, TestSetup};
 
     /// The host protects the directory twice; `check` compares what was in it when each
@@ -76,6 +77,67 @@ mod host {
         }
     }
 
+    /// The host's identity of the file at `path`, not following a symlink, and a line that
+    /// changes with whatever the guest could change of it but its contents.
+    #[cfg(unix)]
+    fn stamp(path: &Path) -> ((u64, u64), String) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let line = format!(
+            "mode {:o} ino {} nlink {} mtime {}.{:09} ctime {}.{:09}",
+            meta.mode(),
+            meta.ino(),
+            meta.nlink(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        );
+        ((meta.dev(), meta.ino()), line)
+    }
+
+    /// The host's identity of the file at `path`, not following a symlink, and a line that
+    /// changes with whatever the guest could change of it but its contents: a chmod or chown
+    /// changes only the WSL metadata, which moves its change time.
+    #[cfg(windows)]
+    fn stamp(path: &Path) -> ((u64, u64), String) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+        let f = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        let handle = f.as_raw_handle();
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+        // SAFETY: the handle is open for both calls, each of which writes one structure.
+        unsafe {
+            assert_ne!(GetFileInformationByHandle(handle, info.as_mut_ptr()), 0);
+            assert_ne!(
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    basic.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                ),
+                0
+            );
+        }
+        // SAFETY: both calls succeeded and filled them in.
+        let (info, basic) = unsafe { (info.assume_init(), basic.assume_init()) };
+        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        let line = format!(
+            "attributes {:x} index {index} nlink {} written {} changed {}",
+            basic.FileAttributes, info.nNumberOfLinks, basic.LastWriteTime, basic.ChangeTime
+        );
+        ((info.dwVolumeSerialNumber as u64, index), line)
+    }
+
     /// What the guest could change in `dir`.
     fn snapshot(dir: &Path) -> String {
         let mut paths: Vec<PathBuf> = fs::read_dir(dir)
@@ -86,16 +148,7 @@ mod host {
         let mut out = String::new();
         for path in paths {
             let meta = fs::symlink_metadata(&path).unwrap();
-            out += &format!(
-                "{path:?} mode {:o} ino {} nlink {} mtime {}.{:09} ctime {}.{:09}\n",
-                meta.mode(),
-                meta.ino(),
-                meta.nlink(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec()
-            );
+            out += &format!("{path:?} {}\n", stamp(&path).1);
             if meta.is_dir() {
                 out += &snapshot(&path);
             } else if meta.is_file() {
@@ -142,13 +195,13 @@ mod host {
             fs::write(shared.join("protected/file"), "kept")?;
             fs::write(shared.join("protected/linked"), "linked")?;
             fs::hard_link(shared.join("protected/linked"), shared.join("free/alias"))?;
-            let linked = fs::metadata(shared.join("protected/linked"))?;
+            let linked = stamp(&shared.join("protected/linked")).0;
             record(&test_setup.tmp_dir, PERIODS[0], "start");
 
             let locked = Arc::new(AtomicBool::new(true));
             let policy = ProtectDirectory {
                 locked: locked.clone(),
-                linked: (linked.dev(), linked.ino()),
+                linked,
             };
             let control_sock = test_setup.tmp_dir.join("control.sock");
             let listener = UnixListener::bind(&control_sock)?;

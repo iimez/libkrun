@@ -23,9 +23,9 @@ mod host {
     #[cfg(feature = "dynamic-linking")]
     use krun::ffier::Symbol;
 
+    use crate::unix_net::UnixListener;
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::thread;
 
