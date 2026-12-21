@@ -101,6 +101,10 @@ const S_ISUID: u32 = 0o04_000;
 const S_IXGRP: u32 = 0o00_010;
 const S_ISGID: u32 = 0o02_000;
 const S_IFLNK: i32 = 0o12_0000;
+// Linux's, as the guest gives them: Windows has no such files.
+const S_IFIFO: i32 = 0o1_0000;
+const S_IFSOCK: i32 = 0o14_0000;
+const S_IFBLK: i32 = 0o6_0000;
 
 // Linux file types for d_type
 pub const DT_UNKNOWN: u32 = 0;
@@ -719,6 +723,18 @@ fn build_stat64(
         (libc::S_IFDIR as u32 | mode_bits, 2u32)
     } else {
         let is_readonly = (file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
+        // A FIFO, socket or device node made by mknod is an empty file on the host: only
+        // its stored mode says what it is.
+        let kind = match stored_mode.map(|mode| mode & libc::S_IFMT as u32) {
+            Some(kind)
+                if [S_IFIFO, S_IFSOCK, libc::S_IFCHR, S_IFBLK]
+                    .iter()
+                    .any(|special| *special as u32 == kind) =>
+            {
+                kind
+            }
+            _ => libc::S_IFREG as u32,
+        };
         let mode_bits = match semantics {
             PermissionSemantics::LinuxSimplified
             | PermissionSemantics::LinuxSimplifiedFixedOwner => {
@@ -734,7 +750,7 @@ fn build_stat64(
             }
             PermissionSemantics::LinuxComplete => 0o644,
         };
-        (libc::S_IFREG as u32 | mode_bits, info.NumberOfLinks)
+        (kind | mode_bits, info.NumberOfLinks)
     };
 
     let access = info.LastAccessTime as u64;
@@ -3119,10 +3135,12 @@ impl FileSystem for PassthroughFs {
                 )?;
             }
             _ => {
+                // The node's type too, as above; never the set-id bits, which these
+                // semantics don't keep.
                 if let Err(e) = write_new_metadata(
                     &child_path,
                     Some(child_g.as_raw()),
-                    (None, None, Some(node_mode & 0o777)),
+                    (None, None, Some(node_mode & !0o7000)),
                     None,
                 ) {
                     debug!("keep the mode of {}: {e}", child_path.display());
@@ -4527,6 +4545,35 @@ mod tests {
         attr.st_mode = mode;
         fs.setattr(CTX, inode, attr, handle, SetattrValid::MODE)
             .unwrap();
+    }
+
+    #[test]
+    fn a_node_made_by_mknod_keeps_its_type_in_simplified_semantics() {
+        let share = Share::new("mknod-simplified");
+        let fs = share.served_as(PermissionSemantics::LinuxSimplified);
+        let kind = |st: &stat64| st.st_mode & libc::S_IFMT as u32;
+        let fifo = S_IFIFO as u32;
+        let entry = fs
+            .mknod(
+                CTX,
+                fuse::ROOT_ID,
+                c"fifo",
+                fifo | 0o644,
+                0,
+                0o022,
+                Extensions::default(),
+            )
+            .unwrap();
+        assert_eq!(kind(&entry.attr), fifo);
+        assert_eq!(entry.attr.st_mode & 0o7777, 0o644);
+        // The guest gives a chmod the node's type, as Linux's FUSE client does.
+        set_mode(&fs, entry.inode, fifo | 0o600, None);
+        drop(fs);
+
+        let fs = share.served_as(PermissionSemantics::LinuxSimplified);
+        let again = fs.lookup(CTX, fuse::ROOT_ID, c"fifo").unwrap();
+        assert_eq!(kind(&again.attr), fifo);
+        assert_eq!(again.attr.st_mode & 0o7777, 0o600);
     }
 
     #[test]
