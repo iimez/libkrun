@@ -17,16 +17,9 @@ mod host {
     use std::fs;
 
     use crate::common::{build_and_run, build_init_config, setup_rootfs};
-    use crate::{ShouldRun, Test, TestOutcome, TestSetup};
+    use crate::{Test, TestOutcome, TestSetup};
 
     impl Test for TestVirtiofsFixedOwner {
-        fn should_run(&self) -> ShouldRun {
-            if !cfg!(any(target_os = "macos", target_os = "linux")) {
-                return ShouldRun::No("a fixed owner takes effect on macOS and Linux hosts only");
-            }
-            ShouldRun::Yes
-        }
-
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
             let root_dir = setup_rootfs(&test_setup)?;
             fs::write(root_dir.join(HOST_FILE), b"from the host")?;
@@ -130,7 +123,8 @@ mod guest {
             assert_owner("/guest-dir");
             mkfifo("/guest-fifo", Mode::from_bits_truncate(0o644)).expect("mkfifo");
             assert_owner("/guest-fifo");
-            symlink(&guest_file, "/guest-link").expect("symlink");
+            // Relative: a Windows host refuses a target that starts at the root.
+            symlink(GUEST_FILE, "/guest-link").expect("symlink");
             assert_owner("/guest-link");
 
             let owner_gid = Gid::from_raw(OWNER_GID);

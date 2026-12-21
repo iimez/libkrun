@@ -337,6 +337,9 @@ pub struct Config {
     /// The permission semantics to be emulated. See the documentation for `PermissionSemantics` for
     /// more details.
     pub semantics: PermissionSemantics,
+
+    /// The owner that `PermissionSemantics::LinuxSimplifiedFixedOwner` reports for every file.
+    pub fixed_owner: Option<(u32, u32)>,
 }
 
 impl Default for Config {
@@ -351,6 +354,7 @@ impl Default for Config {
             export_fsid: 0,
             export_table: None,
             semantics: PermissionSemantics::LinuxComplete,
+            fixed_owner: None,
         }
     }
 }
@@ -689,6 +693,7 @@ pub fn is_handle_read_only(handle: u64) -> bool {
 fn build_stat64(
     ctx: &Context,
     semantics: PermissionSemantics,
+    fixed_owner: Option<(u32, u32)>,
     info: &FileInfo,
     ino: u64,
     handle: Option<HANDLE>,
@@ -777,9 +782,12 @@ fn build_stat64(
     };
 
     match semantics {
-        PermissionSemantics::LinuxSimplified | PermissionSemantics::LinuxSimplifiedFixedOwner => {
+        PermissionSemantics::LinuxSimplified => {
             st.st_uid = ctx.uid;
             st.st_gid = ctx.gid;
+        }
+        PermissionSemantics::LinuxSimplifiedFixedOwner => {
+            (st.st_uid, st.st_gid) = fixed_owner.unwrap_or((ctx.uid, ctx.gid));
         }
         PermissionSemantics::LinuxComplete => {
             if let Some((uid, gid, mode)) = override_stat {
@@ -1889,6 +1897,7 @@ impl PassthroughFs {
         build_stat64(
             ctx,
             self.cfg.semantics,
+            self.cfg.fixed_owner,
             info,
             data.inode,
             handle,
@@ -5511,6 +5520,46 @@ mod tests {
 
     fn permissions(fs: &PassthroughFs, inode: Inode) -> u32 {
         fs.getattr(CTX, inode, None).unwrap().0.st_mode & 0o7777
+    }
+
+    #[test]
+    fn a_fixed_owner_owns_every_file_whoever_asks() {
+        let share = Share::new("fixed-owner");
+        let cfg = Config {
+            root_dir: share.root.clone(),
+            semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+            fixed_owner: Some((1234, 5678)),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let other = Context {
+            uid: 1000,
+            gid: 1000,
+            pid: 0,
+        };
+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+        let file = fs.lookup(CTX, sub, c"inside.txt").unwrap().inode;
+        let (made, handle, _) = fs
+            .create(
+                other,
+                sub,
+                c"made.txt",
+                0o644,
+                false,
+                (LINUX_O_CREAT | 1) as u32,
+                0,
+                Extensions::default(),
+            )
+            .unwrap();
+        fs.release(other, made.inode, 0, handle.unwrap(), false, false, None)
+            .unwrap();
+        for inode in [fuse::ROOT_ID, sub, file, made.inode] {
+            for ctx in [CTX, other] {
+                let st = fs.getattr(ctx, inode, None).unwrap().0;
+                assert_eq!((st.st_uid, st.st_gid), (1234, 5678), "inode {inode}");
+            }
+        }
     }
 
     #[test]

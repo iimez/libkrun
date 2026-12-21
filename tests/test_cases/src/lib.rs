@@ -222,9 +222,15 @@ mod test_virtiofs_readdirplus_refs;
 #[cfg(target_os = "linux")]
 use test_virtiofs_readdirplus_refs::TestVirtiofsReaddirplusRefs;
 
-#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 mod test_virtiofs_fixed_owner;
-#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 use test_virtiofs_fixed_owner::TestVirtiofsFixedOwner;
 
 #[cfg(all(unix, any(feature = "host", target_os = "linux")))]
@@ -331,6 +337,8 @@ fn portable_test_cases() -> Vec<TestCase> {
         TestCase::new("console-term-size", Box::new(TestConsoleTermSize)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-host-changes", Box::new(TestVirtiofsHostChanges)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-root-ro", Box::new(TestVirtiofsRootRo)),
         #[cfg(any(feature = "host", target_os = "linux", windows))]
@@ -749,8 +757,6 @@ fn unix_test_cases() -> Vec<TestCase> {
             "virtiofs-readdirplus-refs",
             Box::new(TestVirtiofsReaddirplusRefs),
         ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-append", Box::new(TestVirtiofsAppend)),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

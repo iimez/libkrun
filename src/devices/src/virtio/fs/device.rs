@@ -228,11 +228,6 @@ impl Fs {
         if cfg!(target_os = "linux") && matches!(semantics, PermissionSemantics::LinuxSimplified) {
             return false;
         }
-        if cfg!(not(any(target_os = "macos", target_os = "linux")))
-            && matches!(semantics, PermissionSemantics::LinuxSimplifiedFixedOwner)
-        {
-            return false;
-        }
         let Some(cfg) = self.passthrough_cfg.as_mut() else {
             return false;
         };
@@ -245,17 +240,13 @@ impl Fs {
             self.cached_attr_timeout
         };
         cfg.xattr = complete;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            cfg.fixed_owner = None;
-        }
+        cfg.fixed_owner = None;
         self.allow_idmap = complete;
         true
     }
 
     /// Sets the owner that `LinuxSimplifiedFixedOwner` reports; fails in any other mode.
     pub fn set_fixed_owner(&mut self, uid: u32, gid: u32) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(cfg) = self.passthrough_cfg.as_mut()
             && matches!(
                 cfg.semantics,
@@ -265,13 +256,11 @@ impl Fs {
             cfg.fixed_owner = Some((uid, gid));
             return true;
         }
-        let _ = (uid, gid);
         false
     }
 
     /// Whether the device is in `LinuxSimplifiedFixedOwner` mode with no owner set.
     pub fn lacks_fixed_owner(&self) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(cfg) = self.passthrough_cfg.as_ref() {
             return matches!(
                 cfg.semantics,
@@ -581,7 +570,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fixed_owner_semantics_keep_attributes_cacheable() {
         let mut fs = filesystem(Some("/".into()));
         assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
@@ -596,7 +584,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fixed_owner_is_rejected_in_other_semantics() {
         let mut fs = filesystem(Some("/".into()));
         let other_semantics: &[PermissionSemantics] = if cfg!(target_os = "linux") {
@@ -616,7 +603,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn changing_semantics_clears_the_fixed_owner() {
         let mut fs = filesystem(Some("/".into()));
         assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
@@ -624,15 +610,6 @@ mod tests {
         assert!(fs.set_permission_semantics(PermissionSemantics::LinuxComplete));
         assert!(fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
         assert!(fs.lacks_fixed_owner());
-    }
-
-    #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn fixed_owner_semantics_are_rejected_off_macos_and_linux() {
-        let mut fs = filesystem(Some("/".into()));
-        assert!(!fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner));
-        assert!(!fs.set_fixed_owner(1234, 5678));
-        assert!(!fs.lacks_fixed_owner());
     }
 
     #[test]

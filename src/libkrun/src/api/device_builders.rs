@@ -761,8 +761,8 @@ impl<'vmm> FsDevice<'vmm> {
     /// and disables attribute caching because ownership depends on the requester.
     /// `LinuxSimplifiedFixedOwner` also disables xattrs and idmaps, but keeps attribute
     /// caching, and needs an owner from [`set_fixed_owner`](Self::set_fixed_owner).
-    /// Selecting `LinuxSimplified` on a Linux host, or `LinuxSimplifiedFixedOwner` on a host
-    /// other than macOS or Linux, returns `ConfigurationError::InvalidArg` without changing the device configuration.
+    /// Selecting `LinuxSimplified` on a Linux host returns `ConfigurationError::InvalidArg` without
+    /// changing the device configuration.
     /// Selecting the semantics again clears the fixed owner.
     /// A NullFs device has no host permission semantics and returns `ConfigurationError::InvalidArg`.
     pub fn set_permission_semantics(
