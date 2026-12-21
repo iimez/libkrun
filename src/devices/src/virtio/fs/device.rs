@@ -30,7 +30,7 @@ use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
 #[cfg(unix)]
-use super::policy::{FsPolicy, PolicyFs};
+use super::policy::{Deferrals, FsPolicy, PolicyFs};
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
@@ -228,6 +228,12 @@ impl Fs {
 
     /// Set the synchronous queue count before creating the MMIO transport.
     pub fn set_num_sync_queues(&mut self, count: u32) {
+        #[cfg(unix)]
+        let count = if self.policy.as_ref().is_some_and(|p| p.may_defer()) {
+            0
+        } else {
+            count
+        };
         self.config.num_sync_queues = count.to_le();
         self.queue_configs.resize(
             self.first_sync_queue() + count as usize,
@@ -337,7 +343,13 @@ impl Fs {
         if self.passthrough_cfg.is_none() {
             return Err(FsError::NoHostDirectory);
         }
+        let may_defer = policy.may_defer();
         self.policy = Some(policy);
+        // A request on a synchronous queue is served on the vCPU and can't be held: a device
+        // whose policy may hold one doesn't offer them.
+        if may_defer {
+            self.set_num_sync_queues(0);
+        }
         Ok(())
     }
 
@@ -447,13 +459,25 @@ impl VirtioDevice for Fs {
         let inode_alloc = Arc::new(InodeAllocator::new());
         let virtual_entries = self.virtual_entries.clone();
         #[cfg(unix)]
-        let (dynamic_shares, policy) = (self.dynamic_shares.clone(), self.policy.clone());
+        let deferrals = match &self.policy {
+            Some(_) => Some(Arc::new(Deferrals::new().map_err(|e| {
+                error!("virtio_fs: failed to create the policy's event: {e}");
+                ActivateError::BadActivate
+            })?)),
+            None => None,
+        };
+        #[cfg(unix)]
+        let (dynamic_shares, policy) = (
+            self.dynamic_shares.clone(),
+            self.policy.clone().zip(deferrals.clone()),
+        );
         // No other host has dynamic shares or checks a policy; this lets one match serve every
         // host.
         #[cfg(not(unix))]
-        let (dynamic_shares, policy) = (
+        let (dynamic_shares, policy, deferrals) = (
             None::<std::convert::Infallible>,
             None::<std::convert::Infallible>,
+            None,
         );
         let server = match (&self.passthrough_cfg, dynamic_shares, policy) {
             #[cfg(unix)]
@@ -464,36 +488,36 @@ impl VirtioDevice for Fs {
                 self.exit_code.clone(),
             ))),
             #[cfg(unix)]
-            (Some(cfg), Some(shares), Some(policy)) => {
+            (Some(cfg), Some(shares), Some((policy, deferrals))) => {
                 FsServer::CheckedDynamic(Server::new(AugmentFs::new(
-                    PolicyFs::new(DynamicRootFs::new(cfg.clone(), &shares), policy),
+                    PolicyFs::new(DynamicRootFs::new(cfg.clone(), &shares), policy, deferrals),
                     &inode_alloc,
                     virtual_entries,
                     self.exit_code.clone(),
                 )))
             }
             #[cfg(unix)]
-            (Some(cfg), None, Some(policy)) if self.read_only => {
+            (Some(cfg), None, Some((policy, deferrals))) if self.read_only => {
                 let inner =
                     PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                         error!("virtio_fs: failed to create passthrough fs: {e}");
                         ActivateError::BadActivate
                     })?;
                 FsServer::CheckedReadOnly(Server::new(AugmentFs::new(
-                    PolicyFs::new(inner, policy),
+                    PolicyFs::new(inner, policy, deferrals),
                     &inode_alloc,
                     virtual_entries,
                     self.exit_code.clone(),
                 )))
             }
             #[cfg(unix)]
-            (Some(cfg), None, Some(policy)) => {
+            (Some(cfg), None, Some((policy, deferrals))) => {
                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                     error!("virtio_fs: failed to create passthrough fs: {e}");
                     ActivateError::BadActivate
                 })?;
                 FsServer::CheckedReadWrite(Server::new(AugmentFs::new(
-                    PolicyFs::new(inner, policy),
+                    PolicyFs::new(inner, policy, deferrals),
                     &inode_alloc,
                     virtual_entries,
                     self.exit_code.clone(),
@@ -563,6 +587,7 @@ impl VirtioDevice for Fs {
             self.allow_idmap,
             self.shm_region.clone(),
             server,
+            deferrals,
             self.worker_stopfd.try_clone().unwrap(),
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
