@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, OsStr};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::mem;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,6 +55,19 @@ struct ShareConfig {
     read_only: bool,
 }
 
+// What the guest sends and is sent, Linux's whatever the host.
+const DT_DIR: u32 = 4;
+const W_OK: u32 = 2;
+
+/// A share's name as the first component of a path.
+fn name_path(name: &CStr) -> PathBuf {
+    #[cfg(unix)]
+    return PathBuf::from(OsStr::from_bytes(name.to_bytes()));
+    // A share's name is UTF-8 on Windows, as `DynamicShares::add` takes it.
+    #[cfg(not(unix))]
+    PathBuf::from(name.to_string_lossy().into_owned())
+}
+
 /// The entries the embedder asked for.
 #[derive(Default)]
 struct ShareList {
@@ -86,7 +102,12 @@ impl DynamicShares {
         if list.shares.contains_key(&name) {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
-        if !std::fs::metadata(host_path)?.is_dir() {
+        // As an errno on every host, so the caller can tell a missing directory from a bad name.
+        let meta = std::fs::metadata(host_path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::from_raw_os_error(libc::ENOENT),
+            _ => e,
+        })?;
+        if !meta.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         let config = ShareConfig {
@@ -235,6 +256,7 @@ impl DynamicRootFs {
             // Negotiated once for the whole filesystem; the shares can't each choose.
             writeback: false,
             // Each share opens a descriptor of its own.
+            #[cfg(unix)]
             proc_sfd_rawfd: None,
             export_table: None,
             ..template
@@ -255,14 +277,20 @@ impl DynamicRootFs {
                 }
             });
         list.served = Arc::downgrade(&served);
+        // Who owns the root: the user serving it, as a passthrough's own files on Linux and macOS;
+        // a Windows file has no owner of its own, so there the device's fixed one, or root.
+        #[cfg(unix)]
+        // SAFETY: these calls can't fail and touch no memory.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        #[cfg(not(unix))]
+        let (uid, gid) = served.template.fixed_owner.unwrap_or((0, 0));
         Self {
             list: shares.list.clone(),
             shares: served,
             root_dirs: Mutex::new(BTreeMap::new()),
             next_root_handle: AtomicU64::new(1),
-            // SAFETY: these calls can't fail and touch no memory.
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            uid,
+            gid,
         }
     }
 
@@ -380,7 +408,7 @@ impl HostNodes for DynamicRootFs {
             return Ok(None);
         }
         let path = with_fs!(share, fs => fs.host_path(inode))?;
-        Ok(path.map(|path| PathBuf::from(OsStr::from_bytes(share.name.to_bytes())).join(path)))
+        Ok(path.map(|path| name_path(&share.name).join(path)))
     }
 
     fn entry_name(&self, inode: Inode) -> Option<CString> {
@@ -826,7 +854,7 @@ impl FileSystem for DynamicRootFs {
                 let added = add_entry(DirEntry {
                     ino: entry.ino,
                     offset: index as u64 + 1,
-                    type_: libc::DT_DIR.into(),
+                    type_: DT_DIR,
                     name: entry.name.to_bytes(),
                 })?;
                 if added == 0 {
@@ -888,7 +916,7 @@ impl FileSystem for DynamicRootFs {
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
         if inode == fuse::ROOT_ID {
-            if mask & libc::W_OK as u32 != 0 {
+            if mask & W_OK != 0 {
                 return Err(linux_errno::eacces());
             }
             return Ok(());
@@ -1008,15 +1036,35 @@ mod tests {
         }
     }
 
+    use crate::virtio::fs::policy::tests::identity_at;
+
+    // What the guest sends and is sent, Linux's whatever the host.
+    const O_RDONLY: u32 = 0;
+    const O_WRONLY: u32 = 1;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+
+    /// A stat's mode, whatever integer type the host's has.
+    fn mode(mode: impl Into<u32>) -> u32 {
+        mode.into()
+    }
+
     fn ctx() -> Context {
+        #[cfg(unix)]
         // SAFETY: these calls can't fail and touch no memory.
-        unsafe {
+        return unsafe {
             Context {
                 uid: libc::getuid(),
                 gid: libc::getgid(),
                 pid: 0,
             }
-        }
+        };
+        #[cfg(windows)]
+        return Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
     }
 
     fn mounted(shares: &DynamicShares) -> DynamicRootFs {
@@ -1077,9 +1125,11 @@ mod tests {
 
     impl ZeroCopyWriter for ReadInto<'_> {
         fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
-            use std::os::unix::fs::FileExt;
             let mut buf = vec![0; count.min(4096)];
-            let n = f.read_at(&mut buf, off)?;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(f, &mut buf, off)?;
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(f, &mut buf, off)?;
             self.0.extend_from_slice(&buf[..n]);
             Ok(n)
         }
@@ -1099,12 +1149,10 @@ mod tests {
         let dir = lookup(&fs, fuse::ROOT_ID, "a").unwrap();
         assert_eq!(dir.entry_timeout, Duration::ZERO);
         assert_eq!(dir.attr_timeout, Duration::ZERO);
-        assert_eq!(dir.attr.st_mode & libc::S_IFMT, libc::S_IFDIR);
+        assert_eq!(mode(dir.attr.st_mode) & S_IFMT, S_IFDIR);
 
         let file = lookup(&fs, dir.inode, "file").unwrap();
-        let (handle, _) = fs
-            .open(ctx(), file.inode, false, libc::O_RDONLY as u32)
-            .unwrap();
+        let (handle, _) = fs.open(ctx(), file.inode, false, O_RDONLY).unwrap();
         assert_eq!(read_file(&fs, file.inode, handle.unwrap()), b"a");
     }
 
@@ -1118,6 +1166,8 @@ mod tests {
         lookup(&fs, dir.inode, "file").unwrap();
     }
 
+    // Windows has no permission bits to take away.
+    #[cfg(unix)]
     #[test]
     fn an_entry_needs_no_right_to_read_its_directory_and_is_a_directory() {
         use std::os::unix::fs::PermissionsExt;
@@ -1185,9 +1235,7 @@ mod tests {
         shares.add("a", a.path(), false).unwrap();
         let dir = lookup(&fs, fuse::ROOT_ID, "a").unwrap();
         let file = lookup(&fs, dir.inode, "file").unwrap();
-        let (handle, _) = fs
-            .open(ctx(), file.inode, false, libc::O_RDONLY as u32)
-            .unwrap();
+        let (handle, _) = fs.open(ctx(), file.inode, false, O_RDONLY).unwrap();
 
         shares.remove("a").unwrap();
         assert_eq!(
@@ -1289,16 +1337,12 @@ mod tests {
 
         let ro = lookup(&fs, fuse::ROOT_ID, "ro").unwrap();
         let file = lookup(&fs, ro.inode, "file").unwrap();
-        assert_eq!(
-            errno(fs.open(ctx(), file.inode, false, libc::O_WRONLY as u32)),
-            erofs
-        );
+        assert_eq!(errno(fs.open(ctx(), file.inode, false, O_WRONLY)), erofs);
         assert_eq!(
             errno(fs.mkdir(ctx(), ro.inode, c"dir", 0o755, 0, Extensions::default())),
             erofs
         );
-        fs.open(ctx(), file.inode, false, libc::O_RDONLY as u32)
-            .unwrap();
+        fs.open(ctx(), file.inode, false, O_RDONLY).unwrap();
 
         let rw = lookup(&fs, fuse::ROOT_ID, "rw").unwrap();
         fs.mkdir(ctx(), rw.inode, c"dir", 0o755, 0, Extensions::default())
@@ -1324,7 +1368,7 @@ mod tests {
             eacces
         );
         let (attr, timeout) = fs.getattr(ctx(), fuse::ROOT_ID, None).unwrap();
-        assert_eq!(attr.st_mode, libc::S_IFDIR | 0o555);
+        assert_eq!(mode(attr.st_mode), S_IFDIR | 0o555);
         assert_eq!(timeout, Duration::ZERO);
     }
 
@@ -1380,7 +1424,7 @@ mod tests {
                 .unwrap()
                 .inode
         };
-        let open = |inode| fs.open(ctx(), inode, false, libc::O_RDONLY as u32);
+        let open = |inode| fs.open(ctx(), inode, false, O_RDONLY);
         let entry = |name: &str| Some(CString::new(name).unwrap());
 
         let file_b = lookup(lookup(fuse::ROOT_ID, "b"), "file");
@@ -1402,7 +1446,6 @@ mod tests {
 
     #[test]
     fn policies_see_paths_under_the_entry_name() {
-        use std::os::unix::fs::MetadataExt;
         use std::sync::Mutex;
 
         use crate::virtio::fs::policy::{
@@ -1443,7 +1486,7 @@ mod tests {
                 .unwrap()
                 .inode
         };
-        let open = |inode| fs.open(ctx(), inode, false, libc::O_RDONLY as u32);
+        let open = |inode| fs.open(ctx(), inode, false, O_RDONLY);
 
         let file_a = lookup(lookup(fuse::ROOT_ID, "a"), "file");
         let file_b = lookup(lookup(fuse::ROOT_ID, "b"), "file");
@@ -1456,17 +1499,11 @@ mod tests {
         shares.remove("b").unwrap();
         open(file_b).unwrap();
 
-        let meta = fs::metadata(b.0.join("file")).unwrap();
+        let file = identity_at(&b.0.join("file"));
         let seen = record.0.lock().unwrap();
         assert_eq!(seen[0].0, Some(PathBuf::from("a/file")));
-        assert_eq!(
-            seen[1],
-            (
-                Some(PathBuf::from("b/file")),
-                Some((meta.dev(), meta.ino()))
-            )
-        );
+        assert_eq!(seen[1], (Some(PathBuf::from("b/file")), Some(file)));
         assert_eq!(seen[2], (Some(PathBuf::new()), None));
-        assert_eq!(seen[3], (None, Some((meta.dev(), meta.ino()))));
+        assert_eq!(seen[3], (None, Some(file)));
     }
 }

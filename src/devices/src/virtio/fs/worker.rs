@@ -17,7 +17,6 @@ use vm_memory::GuestMemoryMmap;
 use super::super::{DescriptorChain, FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
-#[cfg(unix)]
 use super::dynamic_root::DynamicRootFs;
 use super::null_fs::NullFs;
 use super::passthrough::PassthroughFs;
@@ -35,9 +34,7 @@ pub(super) enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
-    #[cfg(unix)]
     Dynamic(Server<AugmentFs<DynamicRootFs>>),
-    #[cfg(unix)]
     CheckedDynamic(Server<AugmentFs<PolicyFs<DynamicRootFs>>>),
     CheckedReadWrite(Server<AugmentFs<PolicyFs<PassthroughFs>>>),
     CheckedReadOnly(Server<AugmentFs<PolicyFs<PassthroughFsRo>>>),
@@ -70,9 +67,7 @@ impl FsServer {
             ReadWrite,
             ReadOnly,
             Null,
-            #[cfg(unix)]
             Dynamic,
-            #[cfg(unix)]
             CheckedDynamic,
             CheckedReadWrite,
             CheckedReadOnly,

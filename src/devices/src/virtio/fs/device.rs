@@ -19,12 +19,10 @@ use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, FsError, Queue,
     QueueConfig, VirtioDevice, VirtioShmRegion,
 };
-#[cfg(unix)]
 use super::DynamicShares;
 use super::ExportTable;
 use super::augment_fs::AugmentFs;
 use super::descriptor_utils::{Reader, Writer};
-#[cfg(unix)]
 use super::dynamic_root::DynamicRootFs;
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
@@ -143,7 +141,6 @@ pub struct Fs {
     shm_region: Option<DeviceShm>,
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
-    #[cfg(unix)]
     dynamic_shares: Option<DynamicShares>,
     policy: Option<Arc<dyn FsPolicy>>,
     virtual_entries: Vec<VirtualDirEntry<'static>>,
@@ -189,7 +186,6 @@ impl Fs {
             shm_region: None,
             passthrough_cfg: fs_cfg,
             read_only,
-            #[cfg(unix)]
             dynamic_shares: None,
             policy: None,
             virtual_entries,
@@ -209,7 +205,6 @@ impl Fs {
 
     /// A device whose root lists host directories that the embedder adds and removes through
     /// [`dynamic_shares`](Self::dynamic_shares) while the guest runs.
-    #[cfg(unix)]
     pub fn new_dynamic(fs_id: String, semantics: PermissionSemantics) -> super::Result<Fs> {
         // Each share gets its own root directory; the rest of the configuration is shared.
         let mut fs = Self::new(fs_id, semantics, Some(PathBuf::new()), false, Vec::new())?;
@@ -218,7 +213,6 @@ impl Fs {
     }
 
     /// The entries of a device made by `new_dynamic`.
-    #[cfg(unix)]
     pub fn dynamic_shares(&self) -> Option<&DynamicShares> {
         self.dynamic_shares.as_ref()
     }
@@ -461,20 +455,14 @@ impl VirtioDevice for Fs {
             None => None,
         };
         let policy = self.policy.clone().zip(deferrals.clone());
-        #[cfg(unix)]
         let dynamic_shares = self.dynamic_shares.clone();
-        // No other host has dynamic shares; this lets one match serve every host.
-        #[cfg(not(unix))]
-        let dynamic_shares = None::<std::convert::Infallible>;
         let server = match (&self.passthrough_cfg, dynamic_shares, policy) {
-            #[cfg(unix)]
             (Some(cfg), Some(shares), None) => FsServer::Dynamic(Server::new(AugmentFs::new(
                 DynamicRootFs::new(cfg.clone(), &shares),
                 &inode_alloc,
                 virtual_entries,
                 self.exit_code.clone(),
             ))),
-            #[cfg(unix)]
             (Some(cfg), Some(shares), Some((policy, deferrals))) => {
                 FsServer::CheckedDynamic(Server::new(AugmentFs::new(
                     PolicyFs::new(DynamicRootFs::new(cfg.clone(), &shares), policy, deferrals),

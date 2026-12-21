@@ -984,7 +984,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle> + HostNodes> FileSystem for P
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::CString;
     use std::fs::{self, File};
     #[cfg(unix)]
@@ -1011,7 +1011,7 @@ mod tests {
 
     /// The host's identity of the file at `path`, not following a symlink.
     #[cfg(unix)]
-    fn identity_at(path: &Path) -> (u64, u64) {
+    pub(crate) fn identity_at(path: &Path) -> (u64, u64) {
         let meta = fs::symlink_metadata(path).unwrap();
         (meta.dev(), meta.ino())
     }
@@ -1019,7 +1019,7 @@ mod tests {
     /// The host's identity of the file at `path`, not following a symlink: its volume and
     /// file index.
     #[cfg(windows)]
-    fn identity_at(path: &Path) -> (u64, u64) {
+    pub(crate) fn identity_at(path: &Path) -> (u64, u64) {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{

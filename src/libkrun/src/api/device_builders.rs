@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
-#[cfg(all(unix, not(any(feature = "tee", feature = "aws-nitro"))))]
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::io;
 use std::io::IsTerminal;
 use std::marker::PhantomData;
@@ -750,46 +750,28 @@ impl<'vmm> FsDevice<'vmm> {
     /// semantics, cache policy and cache timeouts set on this device apply to every entry; the
     /// root and its entries are always looked up without caching. DAX is not supported:
     /// attaching the device with a DAX window set returns `ConfigurationError::InvalidArg`.
-    ///
-    /// Returns `ConfigurationError::Internal` on Windows, where the device is not implemented.
     pub fn new_dynamic(tag: &str) -> Result<Self, ConfigurationError> {
-        #[cfg(unix)]
-        {
-            let fs = devices::virtio::Fs::new_dynamic(
-                tag.to_string(),
-                PermissionSemantics::LinuxComplete,
-            )
-            .map_err(|e| {
+        let fs =
+            devices::virtio::Fs::new_dynamic(tag.to_string(), PermissionSemantics::LinuxComplete)
+                .map_err(|e| {
                 ConfigurationError::Internal(
                     format!("cannot create the virtio-fs device: {e:?}").into(),
                 )
             })?;
-            Ok(Self::with_fs(tag, fs))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tag;
-            Err(dynamic_shares_unsupported())
-        }
+        Ok(Self::with_fs(tag, fs))
     }
 
     /// The handle that adds and removes the entries of a device made by
     /// [`new_dynamic`](Self::new_dynamic). It stays usable after the device is attached
-    /// and the VM is running. Returns `ConfigurationError::InvalidArg` for any other device, and
-    /// `ConfigurationError::Internal` on Windows.
+    /// and the VM is running. Returns `ConfigurationError::InvalidArg` for any other device.
     pub fn dynamic_shares(&self) -> Result<DynamicShares, ConfigurationError> {
-        #[cfg(unix)]
-        {
-            let fs = self.inner.lock().unwrap();
-            let inner = fs.dynamic_shares().ok_or_else(|| {
-                ConfigurationError::invalid_arg("device", "not a device made by new_dynamic")
-            })?;
-            Ok(DynamicShares {
-                inner: inner.clone(),
-            })
-        }
-        #[cfg(not(unix))]
-        Err(dynamic_shares_unsupported())
+        let fs = self.inner.lock().unwrap();
+        let inner = fs.dynamic_shares().ok_or_else(|| {
+            ConfigurationError::invalid_arg("device", "not a device made by new_dynamic")
+        })?;
+        Ok(DynamicShares {
+            inner: inner.clone(),
+        })
     }
 
     /// Set a pre-built [`FsOverlay`] on this device.
@@ -979,7 +961,6 @@ impl<'vmm> FsDevice<'vmm> {
 /// be served when the VM starts is logged and dropped.
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub struct DynamicShares {
-    #[cfg(unix)]
     inner: devices::virtio::fs::DynamicShares,
 }
 
@@ -1020,17 +1001,9 @@ impl DynamicShares {
     /// stays readable to it. Returns `ConfigurationError::InvalidArg` if there is no entry
     /// `name`.
     pub fn remove(&self, name: &str) -> Result<(), ConfigurationError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .remove(name)
-                .map_err(|e| dynamic_share_error("name", e))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(dynamic_shares_unsupported())
-        }
+        self.inner
+            .remove(name)
+            .map_err(|e| dynamic_share_error("name", e))
     }
 }
 
@@ -1042,24 +1015,16 @@ impl DynamicShares {
         host_path: &Path,
         read_only: bool,
     ) -> Result<(), ConfigurationError> {
-        #[cfg(unix)]
-        {
-            self.inner
-                .add(name, host_path, read_only)
-                .map_err(|e| match e.raw_os_error() {
-                    Some(libc::ENOENT | libc::ENOTDIR) => dynamic_share_error("host_path", e),
-                    _ => dynamic_share_error("name", e),
-                })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (name, host_path, read_only);
-            Err(dynamic_shares_unsupported())
-        }
+        self.inner
+            .add(name, host_path, read_only)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => dynamic_share_error("host_path", e),
+                _ => dynamic_share_error("name", e),
+            })
     }
 }
 
-#[cfg(all(unix, not(any(feature = "tee", feature = "aws-nitro"))))]
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 fn dynamic_share_error(argument: &'static str, e: io::Error) -> ConfigurationError {
     match e.raw_os_error() {
         Some(libc::ENOENT | libc::EINVAL | libc::EEXIST | libc::ENOTDIR) => {
@@ -1067,11 +1032,6 @@ fn dynamic_share_error(argument: &'static str, e: io::Error) -> ConfigurationErr
         }
         _ => ConfigurationError::Internal(format!("dynamic share: {e}").into()),
     }
-}
-
-#[cfg(all(not(unix), not(any(feature = "tee", feature = "aws-nitro"))))]
-fn dynamic_shares_unsupported() -> ConfigurationError {
-    ConfigurationError::Internal("dynamic shares are not supported on this host".into())
 }
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -1109,7 +1069,6 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
             }
             fs.set_num_sync_queues(ctx.num_sync_queues);
             // The dynamic root serves no DAX mappings.
-            #[cfg(unix)]
             if self.shm_size.is_some() && fs.dynamic_shares().is_some() {
                 return Err(ConfigurationError::invalid_arg(
                     "dax_window_size",
