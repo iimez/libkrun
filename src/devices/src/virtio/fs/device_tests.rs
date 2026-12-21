@@ -496,3 +496,45 @@ fn reset_before_activation_clears_sync_negotiation() {
     transport.write(0, 0x70, &0u32.to_le_bytes());
     assert!(!fs.lock().unwrap().sync_enabled());
 }
+
+#[cfg(unix)]
+#[test]
+fn only_a_policy_that_may_defer_takes_the_synchronous_queues_away() {
+    struct Deciding(bool);
+    impl FsPolicy for Deciding {
+        fn check(&self, _: &super::super::FsRequest) -> super::super::FsVerdict {
+            super::super::FsVerdict::Allow
+        }
+        fn may_defer(&self) -> bool {
+            self.0
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("libkrun-sync-policy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for may_defer in [false, true] {
+        // Set before the queues and after them, as either may come first.
+        for policy_first in [false, true] {
+            let mut fs = Fs::new(
+                "test".into(),
+                PermissionSemantics::LinuxComplete,
+                Some(dir.clone()),
+                false,
+                Vec::new(),
+            )
+            .unwrap();
+            if !policy_first {
+                fs.set_num_sync_queues(2);
+            }
+            fs.set_policy(Arc::new(Deciding(may_defer))).unwrap();
+            if policy_first {
+                fs.set_num_sync_queues(2);
+            }
+            let offered = fs.avail_features() & (1 << uapi::VIRTIO_FS_F_SYNC) != 0;
+            assert_eq!(
+                offered, !may_defer,
+                "may_defer {may_defer}, policy first {policy_first}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
