@@ -191,7 +191,7 @@ ffier::library_definition!("krun", library_tag = 1,
     enum krun_input::InputEventType,
     trait crate::api::device_builders::AttachDevice = 28,
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-    crate::api::device_builders::DynamicShares = 29,
+    crate::api::device_builders::DynamicShares = 43,
     trait ffier_builtins::PushStr = 12,
     trait ffier_builtins::Error = 13,
     Error for crate::api::error::ConfigurationError,

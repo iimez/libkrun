@@ -10,7 +10,7 @@
 //! specific failures currently returned as `Internal` may be promoted to
 //! dedicated variants in future releases.
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 #[macro_use]
 extern crate log;

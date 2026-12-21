@@ -2798,6 +2798,8 @@ mod tests {
             },
         )
         .unwrap();
+        // "." and ".." are listed, with no attributes and no entry looked up.
+        looked_up.retain(|(name, _)| name != b"." && name != b"..");
         looked_up.sort();
         let ino = |name| fs::metadata(share.root.join(name)).unwrap().ino();
         assert_eq!(

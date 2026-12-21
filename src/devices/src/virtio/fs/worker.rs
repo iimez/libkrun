@@ -21,9 +21,9 @@ use super::descriptor_utils::{Reader, Writer};
 use super::dynamic_root::DynamicRootFs;
 use super::null_fs::NullFs;
 use super::passthrough::PassthroughFs;
-use super::policy::{Deferrals, DeferredRequest};
 #[cfg(unix)]
 use super::policy::PolicyFs;
+use super::policy::{Deferrals, DeferredRequest};
 use super::read_only::PassthroughFsRo;
 use super::server::{Server, reply_error};
 use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion, linux_errno};
@@ -341,8 +341,10 @@ mod tests {
     use utils::eventfd::EFD_NONBLOCK;
     use vm_memory::{Address, ByteValued, Bytes, GuestAddress};
 
+    use super::super::defs::REQ_INDEX;
     use super::super::inode_alloc::InodeAllocator;
-    use super::super::policy::PolicyFs;
+    use super::super::passthrough;
+    use super::super::policy::{FsPolicy, PolicyFs};
     use super::*;
     use crate::legacy::DummyIrqChip;
     use crate::virtio::fs::fuse::{InHeader, InitInCompat, Opcode, OpenIn, OutHeader, ROOT_ID};

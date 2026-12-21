@@ -30,7 +30,7 @@ use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
 #[cfg(unix)]
-use super::policy::{Deferrals, FsPolicy};
+use super::policy::{Deferrals, FsPolicy, PolicyFs};
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;

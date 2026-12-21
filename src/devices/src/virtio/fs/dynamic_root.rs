@@ -4,7 +4,7 @@ use std::io;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -967,12 +967,11 @@ impl FileSystem for DynamicRootFs {
         arg: u64,
         in_size: u32,
         out_size: u32,
-        exit_code: &Arc<AtomicI32>,
     ) -> io::Result<Vec<u8>> {
         not_on_root!(inode);
         let (share, inode) = self.route(inode)?;
         with_fs!(share, fs => fs.ioctl(
-            ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
+            ctx, inode, handle, flags, cmd, arg, in_size, out_size,
         ))
     }
 }
@@ -998,8 +997,8 @@ mod tests {
             Self(dir)
         }
 
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
+        fn path(&self) -> &Path {
+            &self.0
         }
     }
 
@@ -1130,7 +1129,7 @@ mod tests {
         fs::set_permissions(&a.0, fs::Permissions::from_mode(0o700)).unwrap();
         added.unwrap();
         assert_eq!(
-            errno(shares.add("f", a.0.join("file").to_str().unwrap(), false)),
+            errno(shares.add("f", &a.0.join("file"), false)),
             libc::ENOTDIR
         );
     }
@@ -1339,15 +1338,9 @@ mod tests {
         shares.add("a", a.path(), false).unwrap();
         assert_eq!(errno(shares.add("a", a.path(), false)), libc::EEXIST);
         let file = a.0.join("file");
-        assert_eq!(
-            errno(shares.add("f", file.to_str().unwrap(), false)),
-            libc::ENOTDIR
-        );
+        assert_eq!(errno(shares.add("f", &file, false)), libc::ENOTDIR);
         let missing = a.0.join("missing");
-        assert_eq!(
-            errno(shares.add("m", missing.to_str().unwrap(), false)),
-            libc::ENOENT
-        );
+        assert_eq!(errno(shares.add("m", &missing, false)), libc::ENOENT);
     }
 
     #[test]

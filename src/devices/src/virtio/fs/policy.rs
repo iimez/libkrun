@@ -21,7 +21,7 @@ use std::mem;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -963,11 +963,9 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle> + HostNodes> FileSystem for P
         arg: u64,
         in_size: u32,
         out_size: u32,
-        exit_code: &Arc<AtomicI32>,
     ) -> io::Result<Vec<u8>> {
-        self.inner.ioctl(
-            ctx, inode, handle, flags, cmd, arg, in_size, out_size, exit_code,
-        )
+        self.inner
+            .ioctl(ctx, inode, handle, flags, cmd, arg, in_size, out_size)
     }
 }
 
@@ -1012,7 +1010,7 @@ mod tests {
             fs::write(dir.join("file"), b"contents").unwrap();
             std::os::unix::fs::symlink("file", dir.join("symlink")).unwrap();
             let cfg = passthrough::Config {
-                root_dir: dir.to_str().unwrap().to_owned(),
+                root_dir: dir.to_path_buf(),
                 ..Default::default()
             };
             let inner = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();

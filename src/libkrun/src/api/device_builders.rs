@@ -749,19 +749,21 @@ impl<'vmm> FsDevice<'vmm> {
     /// The root is a read-only directory that lists one directory per entry. The permission
     /// semantics, cache policy and cache timeouts set on this device apply to every entry; the
     /// root and its entries are always looked up without caching. DAX is not supported:
-    /// attaching the device with a DAX window set returns `InvalidParam`.
+    /// attaching the device with a DAX window set returns `ConfigurationError::InvalidArg`.
     ///
     /// Returns `ConfigurationError::Internal` on Windows, where the device is not implemented.
     pub fn new_dynamic(tag: &str) -> Result<Self, ConfigurationError> {
         #[cfg(unix)]
         {
-            let fs =
-                devices::virtio::Fs::new_dynamic(tag.to_string(), PermissionSemantics::LinuxComplete)
-                    .map_err(|e| {
-                        ConfigurationError::Internal(
-                            format!("cannot create the virtio-fs device: {e:?}").into(),
-                        )
-                    })?;
+            let fs = devices::virtio::Fs::new_dynamic(
+                tag.to_string(),
+                PermissionSemantics::LinuxComplete,
+            )
+            .map_err(|e| {
+                ConfigurationError::Internal(
+                    format!("cannot create the virtio-fs device: {e:?}").into(),
+                )
+            })?;
             Ok(Self::with_fs(tag, fs))
         }
         #[cfg(not(unix))]
@@ -930,16 +932,12 @@ impl FsDevice<'_> {
     pub fn set_policy(&mut self, policy: Arc<dyn FsPolicy>) -> Result<(), ConfigurationError> {
         #[cfg(unix)]
         {
-            self.inner
-                .lock()
-                .unwrap()
-                .set_policy(policy)
-                .map_err(|_| {
-                    ConfigurationError::invalid_arg(
-                        "policy",
-                        "the device has no host directory to check",
-                    )
-                })
+            self.inner.lock().unwrap().set_policy(policy).map_err(|_| {
+                ConfigurationError::invalid_arg(
+                    "policy",
+                    "the device has no host directory to check",
+                )
+            })
         }
         #[cfg(not(unix))]
         {
