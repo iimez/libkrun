@@ -47,10 +47,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
-    FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileBasicInfo, FileEndOfFileInfo,
-    GetDiskFreeSpaceExW, GetVolumeInformationByHandleW, GetVolumePathNameW,
-    SetFileInformationByHandle,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileBasicInfo,
+    FileEndOfFileInfo, FindClose, FindFirstFileW, GetDiskFreeSpaceExW, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, GetVolumePathNameW, SetFileInformationByHandle,
+    VOLUME_NAME_NONE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
@@ -416,7 +417,54 @@ fn check_name(name: &CStr) -> io::Result<()> {
 
 fn child_path(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
     check_name(name)?;
-    Ok(parent.join(cstr_to_path(name)))
+    let path = parent.join(cstr_to_path(name));
+    refuse_short_name(&path, name.to_bytes())?;
+    Ok(path)
+}
+
+/// Whether `name` has the shape of a generated 8.3 name: at most eight characters, a dot and
+/// three more, ASCII, with a `~`.
+fn is_short_name_shape(name: &[u8]) -> bool {
+    let (base, ext) = match name.iter().rposition(|&b| b == b'.') {
+        Some(dot) => (&name[..dot], &name[dot + 1..]),
+        None => (name, &[][..]),
+    };
+    name.contains(&b'~')
+        && name.is_ascii()
+        && (1..=8).contains(&base.len())
+        && ext.len() <= 3
+        && !base.contains(&b'.')
+}
+
+/// Refuse `name` at `path` as missing if it is only the 8.3 short name of a file whose own name
+/// is another: NTFS resolves both, so a guest could reach a file under a name no rule on its
+/// own name sees. A file whose own name is `name` stays reachable.
+fn refuse_short_name(path: &Path, name: &[u8]) -> io::Result<()> {
+    if !is_short_name_shape(name) {
+        return Ok(());
+    }
+    let wide = path_to_wide(path);
+    let mut found = mem::MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
+    // SAFETY: `wide` is NUL-terminated, and the call writes one structure into `found`.
+    let search = unsafe { FindFirstFileW(wide.as_ptr(), found.as_mut_ptr()) };
+    if search == INVALID_HANDLE_VALUE {
+        // Nothing has that name, as its own or a short one.
+        return Ok(());
+    }
+    // SAFETY: the search is open, and closed once.
+    unsafe { FindClose(search) };
+    // SAFETY: the call succeeded and filled it in.
+    let found = unsafe { found.assume_init() };
+    let len = found
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(found.cFileName.len());
+    let own = String::from_utf16_lossy(&found.cFileName[..len]);
+    if own.as_bytes().eq_ignore_ascii_case(name) {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT)))
 }
 
 /// Refuse a symlink target that resolves outside the shared directory from a link made `depth`
@@ -1375,6 +1423,49 @@ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::R
     if check_name(name).is_err() {
         return Err(io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32));
     }
+    // Before the open, which may create, truncate or delete what the name reaches.
+    if is_short_name_shape(name.to_bytes()) {
+        let flags = OpenFlags {
+            desired_access: FILE_READ_ATTRIBUTES,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        };
+        match nt_open_relative(parent_handle, name, &flags) {
+            Ok(found) => {
+                let found = HandleGuard(found);
+                if !has_own_name(found.as_raw(), name.to_bytes())? {
+                    return Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32));
+                }
+            }
+            Err(e) if is_missing(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    nt_open_relative(parent_handle, name, flags)
+}
+
+/// Whether the entry open as `handle` has `name` as its own name, not only as its 8.3 short one.
+fn has_own_name(handle: HANDLE, name: &[u8]) -> io::Result<bool> {
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: the handle is open, and the call writes at most `buf.len()` units to `buf`.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+        )
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let path = String::from_utf16_lossy(&buf[..n]);
+    let own = path.rsplit('\\').next().unwrap_or("");
+    Ok(own.as_bytes().eq_ignore_ascii_case(name))
+}
+
+/// `NtCreateFile` of `name` relative to `parent_handle`, as given.
+fn nt_open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::Result<HANDLE> {
     let name_path = cstr_to_path(name);
     let mut wide: Vec<u16> = name_path.as_os_str().encode_wide().collect();
     wide.push(0);
@@ -6066,6 +6157,74 @@ mod tests {
             parse_xattrs(&blob[..blob.len() - 1]).len(),
             xattrs.len() - 1
         );
+    }
+
+    /// The 8.3 short name NTFS gives a file, if this volume makes them.
+    fn short_name_of(path: &Path) -> Option<String> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide = path_to_wide(path);
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated, and the call writes at most `buf.len()` units.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
+        }
+        let short = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
+        let name = short.file_name()?.to_str()?.to_string();
+        (Some(name.as_str()) != path.file_name().and_then(|n| n.to_str())).then_some(name)
+    }
+
+    #[test]
+    fn a_short_name_never_reaches_a_file_with_a_long_one() {
+        let share = Share::new("short-names");
+        let long = share.root.join("a-long-secret-name.txt");
+        fs::write(&long, b"secret").unwrap();
+        let Some(short) = short_name_of(&long) else {
+            eprintln!("skipped: short names: this volume makes no 8.3 names");
+            return;
+        };
+        let short = CString::new(short).unwrap();
+        let fs = share.served();
+        let enoent = |r: io::Result<()>| matches!(r, Err(e) if e.raw_os_error() == Some(linux_errno_raw(libc::ENOENT)));
+
+        assert!(
+            enoent(fs.lookup(CTX, fuse::ROOT_ID, &short).map(drop)),
+            "lookup"
+        );
+        assert!(enoent(fs.unlink(CTX, fuse::ROOT_ID, &short)), "unlink");
+        assert!(
+            enoent(fs.rename(CTX, fuse::ROOT_ID, &short, fuse::ROOT_ID, c"moved", 0)),
+            "rename from"
+        );
+        let create = fs.create(
+            CTX,
+            fuse::ROOT_ID,
+            &short,
+            0o644,
+            false,
+            (LINUX_O_CREAT | 1) as u32 | LINUX_O_TRUNC as u32,
+            0,
+            Extensions::default(),
+        );
+        assert!(enoent(create.map(drop)), "create over");
+        fs::write(share.root.join("other"), b"other").unwrap();
+        assert!(
+            enoent(fs.rename(CTX, fuse::ROOT_ID, c"other", fuse::ROOT_ID, &short, 0)),
+            "rename over"
+        );
+        let other = fs.lookup(CTX, fuse::ROOT_ID, c"other").unwrap().inode;
+        assert!(
+            enoent(fs.link(CTX, other, fuse::ROOT_ID, &short).map(drop)),
+            "link over"
+        );
+        assert_eq!(fs::read(&long).unwrap(), b"secret");
+
+        // The file stays reachable by its own name, and a file whose own name has the shape
+        // of a short name is too.
+        fs.lookup(CTX, fuse::ROOT_ID, c"a-long-secret-name.txt")
+            .unwrap();
+        fs::write(share.root.join("PLAIN~1.TXT"), b"plain").unwrap();
+        fs.lookup(CTX, fuse::ROOT_ID, c"PLAIN~1.TXT").unwrap();
     }
 
     #[test]
