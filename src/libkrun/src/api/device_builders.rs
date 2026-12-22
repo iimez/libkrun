@@ -843,6 +843,24 @@ impl<'vmm> FsDevice<'vmm> {
         Ok(())
     }
 
+    /// Set the permission bits a regular file reports in the simplified permission semantics
+    /// while it has none stored (0o644 without this). A Windows file has no execute bit: 0o755
+    /// makes a share's files runnable in the guest, as WSL shows them. The Read-Only attribute
+    /// still takes the write bits away, and a mode the guest stored still wins.
+    ///
+    /// Returns `ConfigurationError::InvalidArg` in `LinuxComplete` semantics, or for bits beyond
+    /// 0o777.
+    #[cfg(target_os = "windows")]
+    pub fn set_default_file_mode(&mut self, mode: u32) -> Result<(), ConfigurationError> {
+        if !self.inner.lock().unwrap().set_default_file_mode(mode) {
+            return Err(ConfigurationError::invalid_arg(
+                "mode",
+                "a default file mode needs a simplified permission semantics, and bits within 0o777",
+            ));
+        }
+        Ok(())
+    }
+
     /// Select guest file-data caching before attaching this device.
     ///
     /// Defaults to `Auto`, which uses close-to-open consistency. `Never` forwards file-data

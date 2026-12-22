@@ -344,6 +344,12 @@ pub struct Config {
 
     /// The owner that `PermissionSemantics::LinuxSimplifiedFixedOwner` reports for every file.
     pub fixed_owner: Option<(u32, u32)>,
+
+    /// The permission bits a regular file reports in the simplified semantics while it has none
+    /// stored: 0o644 without one. A Windows file has no execute bit, so this is how a share's
+    /// files are made runnable in the guest. The Read-Only attribute still takes the write bits
+    /// away, and a mode the guest or WSL stored still wins.
+    pub default_file_mode: Option<u32>,
 }
 
 impl Default for Config {
@@ -359,6 +365,7 @@ impl Default for Config {
             export_table: None,
             semantics: PermissionSemantics::LinuxComplete,
             fixed_owner: None,
+            default_file_mode: None,
         }
     }
 }
@@ -741,10 +748,12 @@ pub fn is_handle_read_only(handle: u64) -> bool {
         .is_some_and(|access| access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_stat64(
     ctx: &Context,
     semantics: PermissionSemantics,
     fixed_owner: Option<(u32, u32)>,
+    default_file_mode: Option<u32>,
     info: &FileInfo,
     ino: u64,
     handle: Option<HANDLE>,
@@ -800,8 +809,8 @@ fn build_stat64(
                 let write = if is_readonly { 0 } else { 0o200 };
                 match stored_mode {
                     Some(mode) => write | (mode & 0o777 & !0o200),
-                    None if is_readonly => 0o444,
-                    None => 0o644,
+                    None if is_readonly => default_file_mode.unwrap_or(0o644) & !0o222,
+                    None => default_file_mode.unwrap_or(0o644),
                 }
             }
             PermissionSemantics::LinuxComplete => 0o644,
@@ -2006,6 +2015,7 @@ impl PassthroughFs {
             ctx,
             self.cfg.semantics,
             self.cfg.fixed_owner,
+            self.cfg.default_file_mode,
             info,
             data.inode,
             handle,
@@ -4062,6 +4072,7 @@ impl PassthroughFs {
             &HOST_CTX,
             PermissionSemantics::LinuxComplete,
             None,
+            None,
             info,
             0,
             None,
@@ -5627,6 +5638,32 @@ mod tests {
         assert!(!fs::metadata(&path).unwrap().permissions().readonly());
         let (attr, _) = fs.getattr(CTX, file, None).unwrap();
         assert_eq!(attr.st_mode, S_IFREG as u32 | 0o755);
+    }
+
+    #[test]
+    fn a_default_file_mode_is_what_a_file_with_none_stored_reports_less_write_where_read_only() {
+        let share = Share::new("simplified-default-mode");
+        let cfg = Config {
+            root_dir: share.root.clone(),
+            semantics: PermissionSemantics::LinuxSimplified,
+            default_file_mode: Some(0o755),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        let file = inside(&fs);
+        let path = share.root.join("sub").join("inside.txt");
+        let mode = |fs: &PassthroughFs| fs.getattr(CTX, file, None).unwrap().0.st_mode;
+        assert_eq!(mode(&fs), S_IFREG as u32 | 0o755);
+        let mut p = fs::metadata(&path).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&path, p.clone()).unwrap();
+        assert_eq!(mode(&fs), S_IFREG as u32 | 0o555);
+        p.set_readonly(false);
+        fs::set_permissions(&path, p).unwrap();
+        // A mode stored for the file wins over the default.
+        write_lx_metadata(&path, (Some(0), Some(0), Some(S_IFREG as u32 | 0o640))).unwrap();
+        assert_eq!(mode(&fs), S_IFREG as u32 | 0o640);
     }
 
     #[test]

@@ -285,6 +285,21 @@ impl Fs {
         false
     }
 
+    /// Sets the permission bits a regular file with none stored reports in the simplified
+    /// semantics (Windows' only: elsewhere a file has its own); fails in `LinuxComplete`, or for
+    /// bits beyond 0o777.
+    #[cfg(target_os = "windows")]
+    pub fn set_default_file_mode(&mut self, mode: u32) -> bool {
+        if let Some(cfg) = self.passthrough_cfg.as_mut()
+            && !matches!(cfg.semantics, PermissionSemantics::LinuxComplete)
+            && mode & !0o777 == 0
+        {
+            cfg.default_file_mode = Some(mode);
+            return true;
+        }
+        false
+    }
+
     /// Whether the device is in `LinuxSimplifiedFixedOwner` mode with no owner set.
     pub fn lacks_fixed_owner(&self) -> bool {
         if let Some(cfg) = self.passthrough_cfg.as_ref() {
