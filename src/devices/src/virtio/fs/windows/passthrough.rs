@@ -4677,6 +4677,7 @@ mod tests {
         GetCurrentProcess, OpenProcessToken, SetThreadToken,
     };
 
+    use super::super::super::dynamic_root::{DynamicRootFs, DynamicShares};
     use super::super::super::policy::tests::identity_at;
     use super::super::super::policy::{Deferrals, FsPolicy, FsRequest, FsVerdict, PolicyFs};
     use super::super::opener::FsOpened;
@@ -4730,12 +4731,15 @@ mod tests {
             })
         }
 
+        /// An opener for `share`, and its root, open.
+        fn with_dir(share: &Share) -> (Arc<Self>, OwnedHandle) {
+            let root = open_entry(FULL_PATH, &share.root, FILE_READ_ATTRIBUTES).unwrap();
+            (Self::new(&root, true), owned(root.into_raw()))
+        }
+
         /// The root of `share` with an opener, and that.
         fn of(share: &Share) -> (Arc<Self>, SharedRoot) {
-            let root = open_entry(FULL_PATH, &share.root, FILE_READ_ATTRIBUTES).unwrap();
-            let opener = Self::new(&root, true);
-            // SAFETY: the handle is the guard's no more.
-            let dir = unsafe { OwnedHandle::from_raw_handle(root.into_raw()) };
+            let (opener, dir) = Self::with_dir(share);
             let root = SharedRoot::from_handle(dir, Some(opener.clone())).unwrap();
             (opener, root)
         }
@@ -5037,6 +5041,39 @@ mod tests {
             .filter(|(_, asked, expected)| asked > expected)
             .collect();
         assert!(off.is_empty(), "asked, expected: {off:?}");
+    }
+
+    /// The entry of a dynamic share, which is added by a process that can't reach it, under a
+    /// path that leads nowhere.
+    #[test]
+    fn a_dynamic_share_is_served_through_its_opener() {
+        let share = Share::new("opener-dynamic");
+        let (opener, dir) = Elsewhere::with_dir(&share);
+        confined(|| {
+            let shares = DynamicShares::new();
+            let nowhere = Path::new(r"Q:\nowhere\at all");
+            shares
+                .add_open("entry", nowhere, dir, Some(opener.clone()), false)
+                .unwrap();
+            let fs = DynamicRootFs::new(Config::default(), &shares);
+            let deferrals = Arc::new(Deferrals::new().unwrap());
+            let fs = PolicyFs::new(fs, Arc::new(Curious), deferrals);
+            fs.init(FsOptions::empty()).unwrap();
+            let entry = fs.lookup(CTX, fuse::ROOT_ID, c"entry").unwrap().inode;
+            let sub = fs.lookup(CTX, entry, c"sub").unwrap().inode;
+            opener.take();
+            fs.unlink(CTX, sub, c"inside.txt").unwrap();
+            assert_eq!(
+                opener.take(),
+                [
+                    "query sub\\inside.txt",
+                    "query sub",
+                    "path",
+                    "open sub\\inside.txt"
+                ]
+            );
+        });
+        assert!(host_names(&share.root.join("sub")).is_empty());
     }
 
     #[test]
@@ -7915,12 +7952,19 @@ mod tests {
 
     /// Serve `config` on a thread that is `Confined`.
     fn serve_confined(config: Config, serve: impl FnOnce(PassthroughFs) + Send) {
+        confined(|| {
+            let fs = PassthroughFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            serve(fs);
+        });
+    }
+
+    /// Do `act` on a thread that is `Confined`.
+    fn confined(act: impl FnOnce() + Send) {
         std::thread::scope(|scope| {
             let served = scope.spawn(|| {
                 let _confined = Confined::new();
-                let fs = PassthroughFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
-                fs.init(FsOptions::empty()).unwrap();
-                serve(fs);
+                act();
             });
             if let Err(panic) = served.join() {
                 std::panic::resume_unwind(panic);
