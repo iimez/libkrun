@@ -166,14 +166,6 @@ struct CreatedEntry<'a> {
 }
 
 impl<'a> CreatedEntry<'a> {
-    fn new(root: Root<'a>, path: &Path) -> Self {
-        Self {
-            root,
-            path: path.to_path_buf(),
-            remove: true,
-        }
-    }
-
     /// An entry a drop leaves alone until `mark_created` records that the open made it, so a
     /// failed open of an entry that already existed does not remove it. It is declared
     /// before the handle it guards, so the entry is closed when the drop removes it.
@@ -1142,13 +1134,15 @@ fn read_link_by_handle(handle: HANDLE) -> io::Result<String> {
 /// file, or the kind WSL makes, an LX symlink, where Windows refuses that. A Windows symlink
 /// needs the right to make them, as `CreateSymbolicLinkW` does, or developer mode; an LX one
 /// needs neither, and the guest follows both, but programs on Windows can't open an LX one.
-fn create_symlink(root: Root, target: &Path, link: &Path) -> io::Result<()> {
+///
+/// Returns the link itself, open with `access` as well.
+fn create_symlink(root: Root, target: &Path, link: &Path, access: u32) -> io::Result<HandleGuard> {
     let data = nt_symlink_data(target)?;
     let handle = HandleGuard(open_handle(
         root,
         link,
         &OpenFlags {
-            desired_access: FILE_WRITE_ATTRIBUTES | DELETE,
+            desired_access: FILE_WRITE_ATTRIBUTES | DELETE | access,
             create_disposition: FILE_CREATE,
             create_options: FILE_SYNCHRONOUS_IO_NONALERT
                 | FILE_OPEN_REPARSE_POINT
@@ -1167,7 +1161,7 @@ fn create_symlink(root: Root, target: &Path, link: &Path) -> io::Result<()> {
         // An empty file otherwise, which the guest didn't ask for.
         let _ = set_delete_disposition(handle.as_raw());
     }
-    made
+    made.map(|()| handle)
 }
 
 /// What a Windows symlink to `target`, a relative path, holds.
@@ -2284,11 +2278,6 @@ impl PassthroughFs {
         set_eas(self.open_inode_for_ea(data, FILE_WRITE_EA)?.as_raw(), eas)
     }
 
-    /// Delete `security.capability` from the entry of `data`.
-    fn drop_capability(&self, data: &InodeData) -> io::Result<()> {
-        self.write_inode_eas(data, &[(KRUN_CAP_EA, &[] as &[u8])])
-    }
-
     /// The ownership and mode stored for the entry of `data` in its WSL metadata extended
     /// attributes. Queried by name, which costs a fraction of an open, when that name still
     /// leads to the entry.
@@ -2305,6 +2294,14 @@ impl PassthroughFs {
         };
         lx.and_then(|lx| lx_metadata(&lx))
             .unwrap_or((None, None, None))
+    }
+
+    /// As `read_metadata`, from `handle`, open on the entry, if it has the right to read them.
+    fn read_metadata_through(&self, data: &InodeData, handle: Option<HANDLE>) -> OverrideStat {
+        match handle.map(get_lx_info_by_handle) {
+            Some(Ok(lx)) => lx_metadata(&lx).unwrap_or_default(),
+            _ => self.read_metadata(data),
+        }
     }
 
     /// Rename `old_path` over `new_path`, an entry of `newdir`, after `rename_entry` was
@@ -2439,7 +2436,9 @@ impl PassthroughFs {
     ) -> stat64 {
         let override_stat = Some(match stored {
             Stored::Known(stat) => stat,
-            Stored::Unknown => data.override_stat(info.ChangeTime, || self.read_metadata(data)),
+            Stored::Unknown => {
+                data.override_stat(info.ChangeTime, || self.read_metadata_through(data, handle))
+            }
         });
         build_stat64(
             ctx,
@@ -2510,21 +2509,25 @@ impl PassthroughFs {
 
         // A child of a mount point needs a handle to learn its volume, and a symlink one to
         // read its target.
+        let mut known = None;
         if !parent_data.is_mount_point
             && let Some((info, stored)) =
                 query_by_name(self.root.as_root(), &child_path).map_err(win_err_to_linux)?
-            && info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
         {
-            return self.entry_from_info(
-                ctx,
-                parent,
-                &parent_data,
-                &child_path,
-                &info,
-                parent_data.volume_serial,
-                None,
-                Stored::Known(stored.unwrap_or_default()),
-            );
+            let stored = stored.unwrap_or_default();
+            if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return self.entry_from_info(
+                    ctx,
+                    parent,
+                    &parent_data,
+                    &child_path,
+                    &info,
+                    parent_data.volume_serial,
+                    None,
+                    Stored::Known(stored),
+                );
+            }
+            known = Some(stored);
         }
 
         let flags = OpenFlags {
@@ -2541,7 +2544,7 @@ impl PassthroughFs {
             &parent_data,
             &child_path,
             handle.as_raw(),
-            None,
+            known,
         )
     }
 
@@ -2685,6 +2688,7 @@ impl PassthroughFs {
 
         let (raw_h, _guard) = match handle.and_then(as_file_handle) {
             Some(h) => (h as HANDLE, None),
+            _ if inode == fuse::ROOT_ID => (self.root.as_raw(), None),
             None if let Some(guard) = self.dup_open_file(inode, FILE_READ_ATTRIBUTES) => {
                 (guard.as_raw(), Some(guard))
             }
@@ -3039,7 +3043,13 @@ impl FileSystem for PassthroughFs {
                 FILE_SYNCHRONOUS_IO_NONALERT
             },
         };
-        let handle = HandleGuard(self.open_inode(&data, &flags).map_err(win_err_to_linux)?);
+        // The root's volume is open already.
+        let on_root = data.volume_serial == self.root_volume_serial && !data.is_mount_point;
+        let handle = match on_root {
+            true => duplicate_handle(self.root.as_raw()),
+            false => self.open_inode(&data, &flags),
+        };
+        let handle = HandleGuard(handle.map_err(win_err_to_linux)?);
         let mut size = FileFsFullSize::default();
         let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
         // SAFETY: the handle is open, and the call fills in the structure of `size`'s class.
@@ -3302,6 +3312,39 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<(stat64, Duration)> {
         let data = self.inode_data(inode)?;
 
+        let mut access = FILE_READ_ATTRIBUTES;
+        let times = SetattrValid::ATIME
+            | SetattrValid::ATIME_NOW
+            | SetattrValid::MTIME
+            | SetattrValid::MTIME_NOW;
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        if valid.intersects(times) || valid.contains(SetattrValid::MODE) && !complete {
+            access |= FILE_WRITE_ATTRIBUTES;
+        }
+        if valid.contains(SetattrValid::SIZE) {
+            access |= FILE_WRITE_DATA;
+        }
+        // One handle for the stored metadata too, also to read it for the reply. If the host
+        // doesn't let it be opened for all of that, each is opened apart below.
+        let stores = valid.contains(SetattrValid::MODE)
+            || complete
+                && valid.intersects(SetattrValid::UID | SetattrValid::GID | SetattrValid::SIZE);
+        let opened = match handle.and_then(as_file_handle) {
+            Some(_) => None,
+            None => {
+                let needed = match stores {
+                    true => access | FILE_WRITE_EA,
+                    false => access,
+                };
+                self.dup_open_file(inode, needed)
+                    .or_else(|| self.open_for_setattr(&data, needed | FILE_READ_EA).ok())
+            }
+        };
+        let write_eas = |values: &[(&[u8], &[u8])]| match &opened {
+            Some(opened) => set_eas(opened.as_raw(), values),
+            None => self.write_inode_eas(&data, values),
+        };
+
         let mut mode_writable: Option<bool> = None;
         let mut known_override: Option<OverrideStat> = None;
         match self.cfg.semantics {
@@ -3315,7 +3358,7 @@ impl FileSystem for PassthroughFs {
                     mode_writable = Some((attr.st_mode & 0o200) != 0);
                     let mode = attr.st_mode & !0o7000;
                     let values = lx_metadata_values((None, None, Some(mode)));
-                    match self.write_inode_eas(&data, &ea_pairs(&values)) {
+                    match write_eas(&ea_pairs(&values)) {
                         Ok(()) => known_override = Some((None, None, Some(mode))),
                         // A volume without extended attributes stores nothing, as for a
                         // new entry.
@@ -3340,7 +3383,7 @@ impl FileSystem for PassthroughFs {
                 {
                     // Single read to inspect current state
                     let (mut current_uid, mut current_gid, mut current_mode) =
-                        self.read_metadata(&data);
+                        self.read_metadata_through(&data, opened.as_ref().map(HandleGuard::as_raw));
 
                     let mut override_changed = false;
 
@@ -3378,11 +3421,10 @@ impl FileSystem for PassthroughFs {
                         if needs_suid_clear {
                             values.push((KRUN_CAP_EA, Vec::new()));
                         }
-                        self.write_inode_eas(&data, &ea_pairs(&values))
-                            .map_err(win_err_to_linux)?;
+                        write_eas(&ea_pairs(&values)).map_err(win_err_to_linux)?;
                         data.privs_dropped.store(false, Ordering::Relaxed);
                     } else if needs_suid_clear
-                        && let Err(e) = self.drop_capability(&data)
+                        && let Err(e) = write_eas(&[(KRUN_CAP_EA, &[] as &[u8])])
                         && e.raw_os_error() != Some(ERROR_EAS_NOT_SUPPORTED as i32)
                     {
                         return Err(win_err_to_linux(e));
@@ -3421,16 +3463,13 @@ impl FileSystem for PassthroughFs {
         let (h, owned_handle) = match handle.and_then(as_file_handle) {
             Some(h) => (h, None),
             None => {
-                let mut desired_access = FILE_READ_ATTRIBUTES;
-                if mode_writable.is_some() || atime.is_some() || mtime.is_some() {
-                    desired_access |= FILE_WRITE_ATTRIBUTES;
-                }
-                if valid.contains(SetattrValid::SIZE) {
-                    desired_access |= FILE_WRITE_DATA;
-                }
-                let guard = match self.dup_open_file(inode, desired_access) {
-                    Some(guard) => guard,
-                    None => self.open_for_setattr(&data, desired_access)?,
+                let guard = match opened {
+                    Some(opened) => opened,
+                    // A guest's handle may still do for these alone.
+                    None => match self.dup_open_file(inode, access) {
+                        Some(guard) => guard,
+                        None => self.open_for_setattr(&data, access)?,
+                    },
                 };
                 (guard.as_raw(), Some(guard))
             }
@@ -3549,27 +3588,45 @@ impl FileSystem for PassthroughFs {
             check_secctx(extensions.secctx.as_ref())?;
         }
 
-        let parent_path = self.parent_path(parent)?;
-        let link_path = child_path(self.root.as_root(), &parent_path, name)?;
+        let parent_data = self.parent_data(parent)?;
+        let parent_path = parent_data.get_path();
+        let root = self.root.as_root();
+        let link_path = child_path(root, &parent_path, name)?;
         check_symlink_target(linkname, parent_path.components().count())?;
         let target = cstr_to_path(linkname);
+        let complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+        let access = match complete {
+            true => FILE_READ_ATTRIBUTES | FILE_WRITE_EA,
+            false => FILE_READ_ATTRIBUTES,
+        };
 
+        // Before the link's handle, which is closed first then.
+        let mut cleanup = CreatedEntry::pending(root, &link_path);
         // Windows requires knowing if a symlink target is a file or a directory, which FUSE
         // doesn't say: it's made one to a file.
-        create_symlink(self.root.as_root(), &target, &link_path).map_err(win_err_to_linux)?;
-        let cleanup = CreatedEntry::new(self.root.as_root(), &link_path);
+        let link = create_symlink(root, &target, &link_path, access).map_err(win_err_to_linux)?;
+        cleanup.mark_created();
 
-        if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+        let mut stored = (None, None, None);
+        if complete {
+            stored = (Some(ctx.uid), Some(ctx.gid), Some(S_IFLNK as u32 | 0o777));
             write_new_metadata(
-                self.root.as_root(),
+                root,
                 &link_path,
-                None,
-                (Some(ctx.uid), Some(ctx.gid), Some(S_IFLNK as u32 | 0o777)),
+                Some(link.as_raw()),
+                stored,
                 extensions.secctx.as_ref(),
             )?;
         }
 
-        let entry = self.do_lookup(&ctx, parent, name)?;
+        let entry = self.entry_from_handle(
+            &ctx,
+            parent,
+            &parent_data,
+            &link_path,
+            link.as_raw(),
+            Some(stored),
+        )?;
         cleanup.keep();
         Ok(entry)
     }
@@ -4516,6 +4573,9 @@ fn path_beneath(root: HANDLE, handle: HANDLE) -> io::Result<Option<PathBuf>> {
 impl PassthroughFs {
     /// The entry of `data` itself, as the server reaches it, opened to read its attributes.
     fn open_host_node(&self, data: &InodeData) -> io::Result<HandleGuard> {
+        if data.inode == fuse::ROOT_ID {
+            return duplicate_handle(self.root.as_raw()).map(HandleGuard);
+        }
         self.open_inode(data, &TO_IDENTIFY).map(HandleGuard)
     }
 }
@@ -4530,6 +4590,16 @@ impl HostNodes for PassthroughFs {
             mode: 0,
             nlink: 0,
         };
+        if inode != fuse::ROOT_ID
+            && data.volume_serial == self.root_volume_serial
+            // Costs less than an open, and tells all of it. Any failure is the open's to tell.
+            && let Ok(Some((info, stored))) =
+                query_by_name(self.root.as_root(), &data.get_path())
+            && info.FileId as u64 == data.file_index
+        {
+            let stored = stored.unwrap_or_default();
+            return Ok(self.host_node_of(&info, data.volume_serial, stored));
+        }
         // No name reaches the file any more. It is still the file the ID stands for, with no
         // links, as the Linux backend says of it through the descriptor it keeps.
         let handle = match self.open_host_node(&data) {
@@ -4608,6 +4678,7 @@ mod tests {
     };
 
     use super::super::super::policy::tests::identity_at;
+    use super::super::super::policy::{Deferrals, FsPolicy, FsRequest, FsVerdict, PolicyFs};
     use super::super::opener::FsOpened;
     use super::*;
 
@@ -4810,6 +4881,162 @@ mod tests {
         let said = String::from_utf8_lossy(&run.stdout);
         assert!(run.status.success(), "{said}");
         assert!(!said.contains("running 0 tests"), "{said}");
+    }
+
+    /// Asks all there is to ask of a request's files, and allows it.
+    struct Curious;
+
+    impl FsPolicy for Curious {
+        fn check(&self, request: &FsRequest) -> FsVerdict {
+            for object in [Some(request.object()), request.target()]
+                .into_iter()
+                .flatten()
+            {
+                object.node();
+                object.parent();
+                object.path();
+                assert!(!object.unidentified());
+            }
+            FsVerdict::Allow
+        }
+    }
+
+    /// Each call may be another process's to make, so one more is one to notice.
+    #[test]
+    fn an_operation_asks_an_opener_no_more_than_it_has_to() {
+        for policed in [false, true] {
+            let share = Share::new(&format!("opener-counts-{policed}"));
+            let (opener, root) = Elsewhere::of(&share);
+            let config = Config {
+                root: Some(Arc::new(root)),
+                ..Default::default()
+            };
+            serve_confined(config, |fs| {
+                if policed {
+                    let deferrals = Arc::new(Deferrals::new().unwrap());
+                    count_calls(&PolicyFs::new(fs, Arc::new(Curious), deferrals), &opener, 1);
+                } else {
+                    count_calls(&fs, &opener, 0);
+                }
+            });
+        }
+    }
+
+    /// Do one of each operation in the directory "sub", and compare how often each asks `opener`
+    /// with what it may, which is `column` of each.
+    fn count_calls<F>(fs: &F, opener: &Elsewhere, column: usize)
+    where
+        F: FileSystem<Inode = Inode, Handle = Handle>,
+    {
+        let top = fuse::ROOT_ID;
+        let ext = Extensions::default;
+        let rw = libc::O_RDWR as u32;
+        let sub = fs.lookup(CTX, top, c"sub").unwrap().inode;
+        opener.take();
+        let mut counts = Vec::new();
+        let mut count = |what: &'static str, expected: [usize; 2]| {
+            let asked = opener.take();
+            println!("{what}: {asked:?}");
+            counts.push((what, asked.len(), expected[column]));
+        };
+
+        let file = fs.lookup(CTX, sub, c"inside.txt").unwrap().inode;
+        count("lookup", [1, 1]);
+        assert!(fs.lookup(CTX, sub, c"none").is_err());
+        count("lookup of no file", [1, 1]);
+        fs.getattr(CTX, file, None).unwrap();
+        count("getattr", [1, 1]);
+        fs.getattr(CTX, top, None).unwrap();
+        // For what is stored for it, which isn't kept while it may still change.
+        count("getattr of the root, just made", [1, 1]);
+        fs.statfs(CTX, file).unwrap();
+        count("statfs", [0, 0]);
+        let handle = fs.open(CTX, file, false, rw).unwrap().0.unwrap();
+        count("open", [1, 3]);
+        fs.getattr(CTX, file, Some(handle)).unwrap();
+        fs.fsync(CTX, file, false, handle).unwrap();
+        fs.release(CTX, file, 0, handle, false, false, None)
+            .unwrap();
+        count("getattr, fsync and release of an open file", [0, 0]);
+        let listing = fs.opendir(CTX, sub, 0).unwrap().0.unwrap();
+        fs.readdir(CTX, sub, listing, 4096, 0, |_| Ok(1)).unwrap();
+        fs.releasedir(CTX, sub, 0, listing).unwrap();
+        count("opendir and readdir", [1, 3]);
+        let made = fs
+            .create(CTX, sub, c"made", 0o644, false, rw, 0, ext())
+            .unwrap();
+        let handle = made.1.unwrap();
+        fs.release(CTX, made.0.inode, 0, handle, false, false, None)
+            .unwrap();
+        count("create", [1, 4]);
+        fs.mkdir(CTX, sub, c"dir", 0o755, 0, ext()).unwrap();
+        count("mkdir", [1, 4]);
+        fs.mknod(CTX, sub, c"node", S_IFREG as u32 | 0o644, 0, 0, ext())
+            .unwrap();
+        count("mknod", [1, 4]);
+        let link = fs.symlink(CTX, c"made", sub, c"link", ext()).unwrap().inode;
+        count("symlink", [1, 4]);
+        fs.readlink(CTX, link).unwrap();
+        count("readlink", [1, 3]);
+        fs.lookup(CTX, sub, c"link").unwrap();
+        count("lookup of a symlink", [2, 2]);
+        let attr = || stat64 {
+            st_mode: 0o600,
+            st_size: 1,
+            // SAFETY: plain data, for which all-zero bytes are a valid value.
+            ..unsafe { mem::zeroed() }
+        };
+        let mode = SetattrValid::MODE;
+        fs.setattr(CTX, file, attr(), None, mode).unwrap();
+        count("chmod", [1, 3]);
+        let times = SetattrValid::ATIME | SetattrValid::MTIME;
+        fs.setattr(CTX, file, attr(), None, times).unwrap();
+        count("utimes", [1, 3]);
+        fs.setattr(CTX, file, attr(), None, SetattrValid::SIZE)
+            .unwrap();
+        count("truncate", [1, 3]);
+        fs.setxattr(CTX, file, c"user.a", b"1", 0).unwrap();
+        count("setxattr", [1, 3]);
+        let _ = fs.getxattr(CTX, file, c"user.a", 0).unwrap();
+        count("getxattr", [1, 3]);
+        let _ = fs.listxattr(CTX, file, 0).unwrap();
+        count("listxattr", [1, 3]);
+        fs.removexattr(CTX, file, c"user.a").unwrap();
+        count("removexattr", [1, 3]);
+        fs.link(CTX, file, sub, c"linked").unwrap();
+        count("link", [3, 8]);
+        fs.rename(CTX, sub, c"made", sub, c"moved", 0).unwrap();
+        count("rename", [2, 8]);
+        fs.rename(CTX, sub, c"moved", sub, c"node", 0).unwrap();
+        count("rename over a file", [2, 8]);
+        fs.unlink(CTX, sub, c"node").unwrap();
+        count("unlink", [1, 4]);
+        fs.rmdir(CTX, sub, c"dir").unwrap();
+        count("rmdir", [1, 4]);
+        fs.unlink(CTX, sub, c"link").unwrap();
+        count("unlink of a symlink", [1, 4]);
+        let handle = fs
+            .create(CTX, top, c"top", 0o644, false, rw, 0, ext())
+            .unwrap();
+        count("create in the root", [1, 3]);
+        fs.release(
+            CTX,
+            handle.0.inode,
+            0,
+            handle.1.unwrap(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        fs.unlink(CTX, top, c"top").unwrap();
+        count("unlink in the root", [1, 3]);
+
+        let off: Vec<_> = counts
+            .iter()
+            .filter(|(_, asked, expected)| asked > expected)
+            .collect();
+        assert!(off.is_empty(), "asked, expected: {off:?}");
     }
 
     #[test]
@@ -6786,7 +7013,9 @@ mod tests {
         let fs = share.served();
         let file = inside(&fs);
 
-        fs.drop_capability(&fs.inode_data(file).unwrap()).unwrap();
+        let data = fs.inode_data(file).unwrap();
+        fs.write_inode_eas(&data, &[(KRUN_CAP_EA, &[] as &[u8])])
+            .unwrap();
     }
 
     #[test]
