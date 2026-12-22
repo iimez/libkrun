@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal};
 use std::mem::MaybeUninit;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle, RawHandle};
-use utils::eventfd::EventFd;
+use std::sync::mpsc::{Sender, channel};
+use std::thread::{self, JoinHandle};
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use utils::windows::AsRawFd;
 use vm_memory::VolatileSlice;
 use windows_sys::Win32::{
@@ -14,6 +16,7 @@ use windows_sys::Win32::{
             CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
             INPUT_RECORD, ReadConsoleInputW,
         },
+        IO::CancelSynchronousIo,
         Pipes::PeekNamedPipe,
         Threading::{INFINITE, WaitForMultipleObjects, WaitForSingleObject},
     },
@@ -25,8 +28,14 @@ use crate::windows_console::ConsoleInputDecoder;
 pub fn input_to_handle_dup(
     handle: *mut core::ffi::c_void,
 ) -> io::Result<Box<dyn PortInput + Send>> {
+    let handle = dup_handle(handle)?;
+    let is_pipe = unsafe { GetFileType(handle.as_raw_handle()) } == FILE_TYPE_PIPE;
+    let watch = is_pipe
+        .then(|| PipeWatch::new(handle.try_clone()?))
+        .transpose()?;
     Ok(Box::new(PortInputHandle {
-        handle: dup_handle(handle)?,
+        handle,
+        watch,
         pending: VecDeque::new(),
         decoder: ConsoleInputDecoder::default(),
     }))
@@ -60,8 +69,68 @@ pub fn output_to_handle_dup(
     Ok(Box::new(PortOutputHandle(owned_handle)))
 }
 
+/// Waits for a pipe to have something to read, or to end. No wait function takes a pipe's
+/// handle, so a thread reads no bytes from it, which returns once there are some. The read
+/// blocks, and only another thread can cancel it.
+struct PipeWatch {
+    ask: Sender<()>,
+    done: EventFd,
+    thread: JoinHandle<()>,
+}
+
+impl PipeWatch {
+    fn new(pipe: OwnedHandle) -> io::Result<PipeWatch> {
+        let (ask, asked) = channel::<()>();
+        let done = EventFd::new(EFD_NONBLOCK)?;
+        let said = done.try_clone()?;
+        let thread = thread::Builder::new()
+            .name("console pipe".into())
+            .spawn(move || {
+                while asked.recv().is_ok() {
+                    let mut none = 0u8;
+                    let mut n = 0;
+                    // Its result doesn't matter: the caller looks at the pipe next.
+                    // SAFETY: the pipe is this thread's own handle, and no bytes are written.
+                    unsafe {
+                        ReadFile(
+                            pipe.as_raw_handle(),
+                            &mut none,
+                            0,
+                            &mut n,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if said.write(1).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(PipeWatch { ask, done, thread })
+    }
+
+    /// Returns with the read over, also when `stopfd` ended the wait: while it is pending, a
+    /// call on any handle of the same pipe end blocks.
+    fn wait(&self, stopfd: Option<&EventFd>) {
+        if self.ask.send(()).is_err() {
+            return;
+        }
+        let mut handles = vec![self.done.as_raw_fd()];
+        handles.extend(stopfd.map(|s| s.as_raw_fd()));
+        wait_for_handles(&handles);
+        while !self.done.wait_timeout(0) {
+            // Again until it's over: a cancel before the read has begun cancels nothing.
+            // SAFETY: the thread's handle is open while its JoinHandle is held.
+            unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) };
+            if self.done.wait_timeout(1) {
+                return;
+            }
+        }
+    }
+}
+
 struct PortInputHandle {
     handle: OwnedHandle,
+    watch: Option<PipeWatch>,
     pending: VecDeque<u8>,
     decoder: ConsoleInputDecoder,
 }
@@ -81,7 +150,7 @@ impl PortInput for PortInputHandle {
             return self.read_console(buf);
         }
 
-        if unsafe { GetFileType(self.as_raw_handle()) } == FILE_TYPE_PIPE {
+        if self.watch.is_some() {
             let mut bytes_available = 0;
             if unsafe {
                 PeekNamedPipe(
@@ -130,6 +199,10 @@ impl PortInput for PortInputHandle {
     }
 
     fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
+        if let Some(watch) = &self.watch {
+            watch.wait(stopfd);
+            return;
+        }
         if !self.handle.is_terminal() {
             std::thread::sleep(std::time::Duration::from_millis(10));
             return;
@@ -279,7 +352,7 @@ mod tests {
         WriteConsoleInputW,
     };
 
-    use super::input_to_handle_dup;
+    use super::{EFD_NONBLOCK, EventFd, input_to_handle_dup};
 
     fn write_console_event(
         handle: std::os::windows::io::RawHandle,
@@ -321,5 +394,51 @@ mod tests {
             input.read_bytes(&mut buffer).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn a_wait_for_a_pipe_ends_with_data_its_end_or_a_stop() {
+        use std::io::{ErrorKind, Write};
+        use std::time::{Duration, Instant};
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        let mut input = input_to_handle_dup(reader.as_raw_handle()).unwrap();
+        let stop = EventFd::new(EFD_NONBLOCK).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            input.read_bytes(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        // Data that comes during the wait, and data that was there before it.
+        let sent = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            writer.write_all(b"one").unwrap();
+            writer
+        });
+        let started = Instant::now();
+        input.wait_until_readable(Some(&stop));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        input.wait_until_readable(Some(&stop));
+        assert_eq!(input.read_bytes(&mut buf).unwrap(), 3);
+        let writer = sent.join().unwrap();
+
+        // A stop ends it with no data, and leaves the pipe usable.
+        let stopper = stop.try_clone().unwrap();
+        let stopped = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stopper.write(1).unwrap();
+        });
+        input.wait_until_readable(Some(&stop));
+        stopped.join().unwrap();
+        assert_eq!(
+            input.read_bytes(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        // The writer gone is the end.
+        drop(writer);
+        input.wait_until_readable(None);
+        assert_eq!(input.read_bytes(&mut buf).unwrap(), 0);
     }
 }
