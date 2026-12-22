@@ -35,6 +35,11 @@ pub struct FsOpened {
 /// `FILE_OPEN_REPARSE_POINT`, and followed without. Names are matched as `NtCreateFile` does
 /// without `OBJ_CASE_INSENSITIVE`.
 ///
+/// A handle with any right to write is enough to replace a file beside it. Windows takes a new
+/// name in the same directory for one, as a link or with `DELETE` as a rename, from a process that
+/// has no right to that directory. So a process that was let write one file may put it in place of
+/// any other there, whatever [`name`](Self::name) refuses.
+///
 /// Every failure is an `NTSTATUS`, as the call would return it, and the guest is given the errno
 /// for it. The methods are called from any thread and at the same time, and may block: only the
 /// request they are for waits.
