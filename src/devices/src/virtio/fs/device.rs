@@ -169,6 +169,10 @@ impl Fs {
         config.num_request_queues = 1u32.to_le();
 
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
+            // Opened now, not when the guest activates the device: the process may have given up
+            // the right to reach it by its path by then. What's wrong with it is reported then.
+            #[cfg(target_os = "windows")]
+            root: passthrough::SharedRoot::open(&root_dir).ok().map(Arc::new),
             root_dir,
             ..Default::default()
         });

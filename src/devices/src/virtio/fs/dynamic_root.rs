@@ -52,6 +52,9 @@ fn share_name(name: &str) -> io::Result<CString> {
 #[derive(Clone)]
 struct ShareConfig {
     host_path: PathBuf,
+    /// The directory, open since it was added, unless it can't be served.
+    #[cfg(windows)]
+    root: Option<Arc<passthrough::SharedRoot>>,
     read_only: bool,
 }
 
@@ -94,8 +97,9 @@ impl DynamicShares {
     ///
     /// Fails with `EINVAL` if `name` is not a single path component, with `EEXIST` if an entry
     /// has that name, with `ENOTDIR` if `host_path` is not a directory, and with the error of
-    /// `stat()` if it can't be reached. The directory is not opened: an entry, like a share of
-    /// its own, needs no right to read the directory's entries, only to reach what is in it.
+    /// `stat()` if it can't be reached. The directory is not opened, or on Windows only to reach
+    /// what is in it: an entry, like a share of its own, needs no right to read the directory's
+    /// entries.
     pub fn add(&self, name: &str, host_path: &Path, read_only: bool) -> io::Result<()> {
         let name = share_name(name)?;
         let mut list = self.list.lock().unwrap();
@@ -111,6 +115,8 @@ impl DynamicShares {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         let config = ShareConfig {
+            #[cfg(windows)]
+            root: passthrough::SharedRoot::open(host_path).ok().map(Arc::new),
             host_path: host_path.to_path_buf(),
             read_only,
         };
@@ -202,6 +208,8 @@ impl ServedShares {
         }
         let cfg = passthrough::Config {
             root_dir: config.host_path.clone(),
+            #[cfg(windows)]
+            root: config.root.clone(),
             ..self.template.clone()
         };
         let inode_alloc = Arc::new(InodeAllocator::starting_at(share_root(id) + 1));
@@ -258,6 +266,8 @@ impl DynamicRootFs {
             // Each share opens a descriptor of its own.
             #[cfg(unix)]
             proc_sfd_rawfd: None,
+            #[cfg(windows)]
+            root: None,
             export_table: None,
             ..template
         };

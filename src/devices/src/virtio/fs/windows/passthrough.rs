@@ -1918,6 +1918,10 @@ impl PassthroughFs {
             Some(root) => root.clone(),
             None => Arc::new(SharedRoot::open(&cfg.root_dir)?),
         };
+        // Removed since it was opened, though the handle still reaches it.
+        if get_file_info_by_handle_compat(root.as_raw())?.NumberOfLinks == 0 {
+            return Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32));
+        }
         let root_volume_serial = get_volume_serial_by_handle(root.as_raw())?;
 
         Ok(PassthroughFs {
