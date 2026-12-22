@@ -1112,7 +1112,7 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("dir")).unwrap();
             fs::write(dir.join("file"), b"contents").unwrap();
-            symlink("file", dir.join("symlink").as_path());
+            let linked = symlink("file", dir.join("symlink").as_path());
             let cfg = passthrough::Config {
                 root_dir: dir.to_path_buf(),
                 ..Default::default()
@@ -1125,6 +1125,16 @@ pub(crate) mod tests {
             let deferrals = Arc::new(Deferrals::new().unwrap());
             let fs = PolicyFs::new(inner, rules.clone(), deferrals.clone());
             fs.init(FsOptions::empty()).unwrap();
+            if !linked {
+                fs.symlink(
+                    ctx(),
+                    c"file",
+                    fuse::ROOT_ID,
+                    c"symlink",
+                    Extensions::default(),
+                )
+                .unwrap();
+            }
             Share {
                 dir,
                 rules,

@@ -42,11 +42,11 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_EAS_NOT_SUPPORTED,
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED,
-    STATUS_BUFFER_OVERFLOW, STATUS_DELETE_PENDING, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_EAS_ON_FILE,
-    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_IMPLEMENTED,
-    STATUS_NOT_SUPPORTED, UNICODE_STRING,
+    ERROR_PRIVILEGE_NOT_HELD, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DELETE_PENDING,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+    STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NONEXISTENT_EA_ENTRY,
+    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -99,6 +99,8 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const DELETE: u32 = 0x0001_0000;
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// The version of an LX symlink that holds its target itself.
+const LX_SYMLINK_VERSION: u32 = 2;
 // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
 const FILE_CREATED: usize = 2;
 // A symlink's reparse data says its target is relative to the link.
@@ -875,7 +877,7 @@ fn build_stat64(
     let stored_mode = override_stat.and_then(|(_, _, mode)| mode);
 
     let (base_mode, nlink) = if is_symlink {
-        if let Some(Ok(target)) = handle.map(read_lx_symlink_by_handle) {
+        if let Some(Ok(target)) = handle.map(read_symlink_by_handle) {
             // st_size MUST match the exact length returned by readlink()
             size = target.len() as i64;
         }
@@ -974,6 +976,19 @@ fn build_stat64(
     st
 }
 
+/// The target of the symlink `handle` is open on, as `readlink` gives it to the guest.
+fn read_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
+    let mut target = match read_lx_symlink_by_handle(handle) {
+        Ok(target) => target,
+        // Windows' own separates by '\\', and the guest by '/'.
+        Err(_) => read_link_by_handle(handle)?.replace('\\', "/").into_bytes(),
+    };
+    // Cap to PATH_MAX (4096) to match Linux parity exactly.
+    // While Windows NT paths can be 32k, FUSE/Linux expects a max of 4096 bytes.
+    target.truncate(4096);
+    Ok(target)
+}
+
 fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
     let mut buffer = [0u8; 16384];
     let mut bytes_returned = 0u32;
@@ -1009,8 +1024,16 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
         ));
     }
 
-    // Target UTF-8 bytes start at offset 8
-    Ok(buffer[8..8 + data_len].to_vec())
+    // The version, and the target in UTF-8 with no NUL.
+    match buffer[8..8 + data_len].split_first_chunk() {
+        Some((version, target)) if u32::from_le_bytes(*version) == LX_SYMLINK_VERSION => {
+            Ok(target.to_vec())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unsupported LX_SYMLINK version",
+        )),
+    }
 }
 
 /// The target of the Windows symlink or junction open as `handle`, as it's stored.
@@ -1062,9 +1085,40 @@ fn read_link_by_handle(handle: HANDLE) -> io::Result<String> {
     })
 }
 
-/// Make a Windows symlink to a file at `link` beneath `root`, to `target`, a relative path. It needs the right to
-/// make symlinks, as `CreateSymbolicLinkW` does, or Windows in developer mode.
+/// Make a symlink at `link` beneath `root`, to `target`, a relative path: a Windows one, to a
+/// file, or the kind WSL makes, an LX symlink, where Windows refuses that. A Windows symlink
+/// needs the right to make them, as `CreateSymbolicLinkW` does, or developer mode; an LX one
+/// needs neither, and the guest follows both, but programs on Windows can't open an LX one.
 fn create_symlink(root: HANDLE, target: &Path, link: &Path) -> io::Result<()> {
+    let data = nt_symlink_data(target)?;
+    let handle = HandleGuard(open_handle(
+        root,
+        link,
+        &OpenFlags {
+            desired_access: FILE_WRITE_ATTRIBUTES | DELETE,
+            create_disposition: FILE_CREATE,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_NON_DIRECTORY_FILE,
+        },
+    )?);
+    let mut made = set_reparse_point(handle.as_raw(), IO_REPARSE_TAG_SYMLINK, &data);
+    if let Err(e) = &made
+        && e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32)
+    {
+        let mut data = LX_SYMLINK_VERSION.to_le_bytes().to_vec();
+        data.extend_from_slice(target.as_os_str().as_encoded_bytes());
+        made = set_reparse_point(handle.as_raw(), IO_REPARSE_TAG_LX_SYMLINK as u32, &data);
+    }
+    if made.is_err() {
+        // An empty file otherwise, which the guest didn't ask for.
+        let _ = set_delete_disposition(handle.as_raw());
+    }
+    made
+}
+
+/// What a Windows symlink to `target`, a relative path, holds.
+fn nt_symlink_data(target: &Path) -> io::Result<Vec<u8>> {
     let target: Vec<u8> = target
         .as_os_str()
         .encode_wide()
@@ -1077,48 +1131,43 @@ fn create_symlink(root: HANDLE, target: &Path, link: &Path) -> io::Result<()> {
             ERROR_FILENAME_EXCED_RANGE as i32,
         ));
     }
-    let mut data = Vec::with_capacity(8 + len);
-    data.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+    let mut data = Vec::with_capacity(len);
     let size = target.len() as u16;
-    for half in [len as u16, 0, size, size, 0, size] {
+    for half in [size, size, 0, size] {
         data.extend_from_slice(&half.to_le_bytes());
     }
     data.extend_from_slice(&SYMLINK_FLAG_RELATIVE.to_le_bytes());
     data.extend_from_slice(&target);
     data.extend_from_slice(&target);
+    Ok(data)
+}
 
-    let handle = HandleGuard(open_handle(
-        root,
-        link,
-        &OpenFlags {
-            desired_access: FILE_WRITE_ATTRIBUTES | DELETE,
-            create_disposition: FILE_CREATE,
-            create_options: FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_OPEN_REPARSE_POINT
-                | FILE_NON_DIRECTORY_FILE,
-        },
-    )?);
+/// Make the file `handle` is open on a reparse point of the kind `tag`, holding `data`, which is
+/// at most `MAX_REPARSE_DATA_LEN` long.
+fn set_reparse_point(handle: HANDLE, tag: u32, data: &[u8]) -> io::Result<()> {
+    let mut buffer = Vec::with_capacity(8 + data.len());
+    buffer.extend_from_slice(&tag.to_le_bytes());
+    // The length, and two reserved bytes.
+    buffer.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(data);
     let mut returned = 0u32;
-    // SAFETY: the call reads `data` and writes nothing back.
+    // SAFETY: the call reads `buffer` and writes nothing back.
     let result = unsafe {
         DeviceIoControl(
-            handle.as_raw(),
+            handle,
             FSCTL_SET_REPARSE_POINT,
-            data.as_ptr() as *const _,
-            data.len() as u32,
+            buffer.as_ptr() as *const _,
+            buffer.len() as u32,
             ptr::null_mut(),
             0,
             &mut returned,
             ptr::null_mut(),
         )
     };
-    if result == 0 {
-        let e = io::Error::last_os_error();
-        // An empty file otherwise, which the guest didn't ask for.
-        let _ = set_delete_disposition(handle.as_raw());
-        return Err(e);
+    match result {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The ownership and mode the WSL metadata extended attributes of `lx` hold, if any.
@@ -2715,7 +2764,8 @@ impl PassthroughFs {
                 if name_bytes != b"." && name_bytes != b".." {
                     let attrs = entry.FileAttributes;
                     let d_type = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                        && entry.EaSize == IO_REPARSE_TAG_SYMLINK
+                        && [IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_LX_SYMLINK as u32]
+                            .contains(&entry.EaSize)
                     {
                         DT_LNK
                     } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -3327,38 +3377,18 @@ impl FileSystem for PassthroughFs {
             },
         )?);
 
-        let mut buf = match read_lx_symlink_by_handle(handle.as_raw()) {
-            Ok(buf) => buf,
-            _ => read_link_by_handle(handle.as_raw())
-                .map_err(win_err_to_linux)?
-                .into_bytes(),
-        };
-
-        // Convert Windows path formatting back to a Linux-friendly format.
-        // Windows symlinks use '\', but the FUSE Linux guest expects '/'
-        buf.iter_mut().for_each(|b| {
-            if *b == b'\\' {
-                *b = b'/'
-            }
-        });
-
-        // Cap to PATH_MAX (4096) to match Linux parity exactly.
-        // While Windows NT paths can be 32k, FUSE/Linux expects a max of 4096 bytes.
-        buf.truncate(4096);
-
-        Ok(buf)
+        read_symlink_by_handle(handle.as_raw()).map_err(win_err_to_linux)
     }
 
     /*
-     * Current implementation makes a Windows symlink, as mklink does.
+     * Makes a Windows symlink, as mklink does, or an LX symlink where the process has no right to
+     * make that: the guest follows it alike, but programs on Windows can't open it.
      *
      * The Limitation is that absolute paths from the guest (e.g., "/etc/passwd") are treated as drive-relative
      * on Windows, so they are refused with EINVAL.
      *
      * TODO:
-     * To support true absolute guest symlinks, we need to set an IO_REPARSE_TAG_LX_SYMLINK reparse point using
-     * DeviceIoControl. This will allow storing arbitrary Linux-style paths
-     * without host-side resolution.
+     * An LX symlink could hold an absolute one, and any other Linux path, without host-side resolution.
      */
     fn symlink(
         &self,
@@ -4451,7 +4481,7 @@ mod tests {
     use std::os::windows::fs::symlink_file;
     use std::process;
 
-    use windows_sys::Win32::Foundation::{ERROR_PRIVILEGE_NOT_HELD, LocalFree};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
         SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
@@ -5430,12 +5460,158 @@ mod tests {
         }
     }
 
+    /// Make an LX symlink at `link` naming `target`, from the bytes one is.
+    fn lx_symlink(target: &[u8], link: &Path) {
+        fs::write(link, b"").unwrap();
+        let mut data = vec![
+            0x1d,
+            0,
+            0,
+            0xa0,
+            4 + target.len() as u8,
+            0,
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+        ];
+        data.extend_from_slice(target);
+        let handle = open_attributes(link, FILE_WRITE_ATTRIBUTES);
+        // SAFETY: the call reads `data` and writes nothing back.
+        let done = unsafe {
+            DeviceIoControl(
+                handle.as_raw(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr() as *const _,
+                data.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut 0,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(done, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn reparse_tag(path: &Path) -> u32 {
+        let handle = open_attributes(path, FILE_READ_ATTRIBUTES);
+        get_file_info_by_handle(handle.as_raw()).unwrap().ReparseTag
+    }
+
+    /// Use the symlink `name` in the root of the share, which names `target`, as a guest does,
+    /// and remove it.
+    fn use_a_symlink(fs: &PassthroughFs, name: &CStr, target: &str) {
+        let top = fuse::ROOT_ID;
+        let found = fs.lookup(CTX, top, name).unwrap();
+        let link = found.inode;
+        for attr in [found.attr, fs.getattr(CTX, link, None).unwrap().0] {
+            assert_eq!(
+                attr.st_mode & libc::S_IFMT as u32,
+                S_IFLNK as u32,
+                "{name:?}"
+            );
+            assert_eq!(attr.st_size, target.len() as i64, "{name:?}");
+        }
+        assert_eq!(
+            fs.readlink(CTX, link).unwrap(),
+            target.as_bytes(),
+            "{name:?}"
+        );
+
+        let listed = |name: &CStr| {
+            let (dir, _) = fs.opendir(CTX, top, 0).unwrap();
+            let mut kind = None;
+            fs.readdir(CTX, top, dir.unwrap(), 65536, 0, |entry| {
+                if entry.name == name.to_bytes() {
+                    kind = Some(entry.type_);
+                }
+                Ok(1)
+            })
+            .unwrap();
+            fs.releasedir(CTX, top, 0, dir.unwrap()).unwrap();
+            kind
+        };
+        assert_eq!(listed(name), Some(DT_LNK), "{name:?}");
+
+        // Over another of its kind or not, and into a directory.
+        fs.symlink(CTX, c"gone", top, c"over", Extensions::default())
+            .unwrap();
+        fs.rename(CTX, top, name, top, c"over", 0).unwrap();
+        assert_eq!(fs.readlink(CTX, link).unwrap(), target.as_bytes());
+        assert_eq!(fs.lookup(CTX, top, c"over").unwrap().inode, link);
+        let sub = fs.lookup(CTX, top, c"sub").unwrap().inode;
+        fs.rename(CTX, top, c"over", sub, name, 0).unwrap();
+        assert_eq!(fs.readlink(CTX, link).unwrap(), target.as_bytes());
+        fs.unlink(CTX, sub, name).unwrap();
+        let gone = io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT));
+        refused(fs.lookup(CTX, sub, name), gone, "a removed link was found");
+        assert_eq!(listed(name), None, "{name:?}");
+    }
+
+    #[test]
+    fn a_symlink_of_either_kind_is_one_to_the_guest() {
+        let share = Share::new("symlink-kinds");
+        lx_symlink("sub/ünside.txt".as_bytes(), &share.root.join("lx"));
+        let fs = share.served();
+        use_a_symlink(&fs, c"lx", "sub/ünside.txt");
+        if nt_symlink("sub\\ünside.txt", &share.root.join("nt")) {
+            use_a_symlink(&fs, c"nt", "sub/ünside.txt");
+        }
+    }
+
+    /// A process with the right to make a Windows symlink makes that, and one without an LX one.
+    #[test]
+    fn a_symlink_is_made_without_the_right_to_make_one() {
+        let share = Share::new("symlink-right");
+        let may = nt_symlink("sub/inside.txt", &share.base.join("probe"));
+        let make = |fs: &PassthroughFs, name: &CStr| {
+            let ext = Extensions::default();
+            fs.symlink(CTX, c"sub/inside.txt", fuse::ROOT_ID, name, ext)
+                .unwrap();
+        };
+        make(&share.served(), c"by-token");
+        let expected = match may {
+            true => IO_REPARSE_TAG_SYMLINK,
+            false => IO_REPARSE_TAG_LX_SYMLINK as u32,
+        };
+        assert_eq!(reparse_tag(&share.root.join("by-token")), expected);
+
+        grant_own_sid(&share.root);
+        let config = Config {
+            root: Some(Arc::new(SharedRoot::open(&share.root).unwrap())),
+            ..Default::default()
+        };
+        serve_confined(config, |fs| {
+            make(&fs, c"confined");
+            let tag = Mutex::new(0);
+            from_outside(|| *tag.lock().unwrap() = reparse_tag(&share.root.join("confined")));
+            match tag.into_inner().unwrap() {
+                IO_REPARSE_TAG_SYMLINK => {
+                    eprintln!("skipped: an LX symlink: in developer mode Windows refuses no other")
+                }
+                tag => assert_eq!(tag, IO_REPARSE_TAG_LX_SYMLINK as u32),
+            }
+            use_a_symlink(&fs, c"confined", "sub/inside.txt");
+
+            refused(
+                fs.symlink(
+                    CTX,
+                    c"../outside.txt",
+                    fuse::ROOT_ID,
+                    c"out",
+                    Extensions::default(),
+                ),
+                einval(),
+                "a link out of the share was made",
+            );
+        });
+    }
+
     #[test]
     fn making_a_symlink_leaves_its_target_as_it_was() {
         let share = Share::new("symlink-target");
-        if !nt_symlink("share", &share.base.join("probe")) {
-            return;
-        }
         let target = share.root.join("sub").join("inside.txt");
         write_lx_metadata(
             &target,
@@ -5461,9 +5637,6 @@ mod tests {
     #[test]
     fn a_symlink_naming_its_parent_directory_is_made() {
         let share = Share::new("symlink-parent");
-        if !nt_symlink("share", &share.base.join("probe")) {
-            return;
-        }
         let fs = share.served();
         let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
 
@@ -5472,18 +5645,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(link.attr.st_mode & libc::S_IFMT as u32, S_IFLNK as u32);
-        assert_eq!(
-            fs::read_link(share.root.join("sub").join("up")).unwrap(),
-            Path::new("..")
-        );
+        assert_eq!(fs.readlink(CTX, link.inode).unwrap(), b"..");
     }
 
     #[test]
     fn a_change_to_a_symlink_the_guest_made_lands_on_the_link() {
         let share = Share::new("symlink-change");
-        if !nt_symlink("share", &share.base.join("probe")) {
-            return;
-        }
         let fs = share.served();
         let link = fs
             .symlink(
@@ -5665,19 +5832,16 @@ mod tests {
         let share = Share::new("by-name-symlink");
         let fs = share.served();
         fs::write(share.root.join("target.txt"), b"0123456789").unwrap();
-        let link = match fs.symlink(
-            CTX,
-            c"target.txt",
-            fuse::ROOT_ID,
-            c"link",
-            Extensions::default(),
-        ) {
-            Ok(entry) => entry.inode,
-            Err(e) => {
-                eprintln!("skipped: this host cannot create symlinks: {e}");
-                return;
-            }
-        };
+        let link = fs
+            .symlink(
+                CTX,
+                c"target.txt",
+                fuse::ROOT_ID,
+                c"link",
+                Extensions::default(),
+            )
+            .unwrap()
+            .inode;
 
         let target = fs.lookup(CTX, fuse::ROOT_ID, c"target.txt").unwrap().attr;
         let by_lookup = fs.lookup(CTX, fuse::ROOT_ID, c"link").unwrap().attr;
@@ -5988,16 +6152,14 @@ mod tests {
         let share = Share::new("lx-symlink");
         let fs = share.served();
         fs::write(share.root.join("target.txt"), b"0123456789").unwrap();
-        if let Err(e) = fs.symlink(
+        fs.symlink(
             USER,
             c"target.txt",
             fuse::ROOT_ID,
             c"link",
             Extensions::default(),
-        ) {
-            eprintln!("skipped: this host cannot create symlinks: {e}");
-            return;
-        }
+        )
+        .unwrap();
 
         assert_eq!(
             stored_lx(&share.root.join("link")),
@@ -6010,20 +6172,15 @@ mod tests {
     fn a_symlink_to_a_nested_target_is_created() {
         let share = Share::new("symlink-nested");
         let fs = share.served();
-        let entry = match fs.symlink(
-            USER,
-            c"sub/inside.txt",
-            fuse::ROOT_ID,
-            c"link",
-            Extensions::default(),
-        ) {
-            Ok(entry) => entry,
-            Err(e) if !share.root.join("link").exists() => {
-                eprintln!("skipped: this host cannot create symlinks: {e}");
-                return;
-            }
-            Err(e) => panic!("the link was made but the symlink failed: {e}"),
-        };
+        let entry = fs
+            .symlink(
+                USER,
+                c"sub/inside.txt",
+                fuse::ROOT_ID,
+                c"link",
+                Extensions::default(),
+            )
+            .unwrap();
 
         assert_eq!(entry.attr.st_mode & libc::S_IFMT as u32, S_IFLNK as u32);
         assert_eq!(fs.readlink(CTX, entry.inode).unwrap(), b"sub/inside.txt");
@@ -6676,10 +6833,13 @@ mod tests {
     #[test]
     fn a_symlink_is_never_gone_through() {
         let share = Share::new("through");
-        if !nt_symlink(share.outside.to_str().unwrap(), &share.root.join("to-file")) {
-            return;
+        lx_symlink(b"../outside.txt", &share.root.join("lx-to-file"));
+        lx_symlink(b"..", &share.root.join("lx-to-dir"));
+        let mut links = vec![c"lx-to-file", c"lx-to-dir", c"moved"];
+        if nt_symlink(share.outside.to_str().unwrap(), &share.root.join("to-file")) {
+            std::os::windows::fs::symlink_dir(&share.base, share.root.join("to-dir")).unwrap();
+            links.extend([c"to-file", c"to-dir"]);
         }
-        std::os::windows::fs::symlink_dir(&share.base, share.root.join("to-dir")).unwrap();
         let fs = share.served();
         let ext = Extensions::default;
         // The guest's own link: inside the share where it's made, leading out once moved.
@@ -6691,7 +6851,7 @@ mod tests {
         let enotdir = || io::Error::from_raw_os_error(linux_errno_raw(libc::ENOTDIR));
         let eloop = || io::Error::from_raw_os_error(linux_errno_raw(libc::ELOOP));
         let rw = libc::O_RDWR as u32;
-        for link in [c"to-dir", c"to-file", c"moved"] {
+        for link in links {
             let inode = fs.lookup(CTX, fuse::ROOT_ID, link).unwrap().inode;
             refused(
                 fs.lookup(CTX, inode, c"outside.txt"),
@@ -7063,18 +7223,12 @@ mod tests {
         }
         is_at(other, "swapped");
 
-        // A symlink, where the host lets one be made without a privilege.
-        match fs.symlink(CTX, c"sub/inside.txt", top, c"link", ext()) {
-            Ok(link) => {
-                let target = fs.readlink(CTX, link.inode).unwrap();
-                assert_eq!(target, b"sub/inside.txt");
-                fs.unlink(CTX, top, c"link").unwrap();
-            }
-            Err(e) => {
-                assert_eq!(e.raw_os_error(), Some(linux_errno_raw(libc::EPERM)));
-                eprintln!("skipped: a symlink: this host asks for a privilege to make one");
-            }
-        }
+        let link = fs
+            .symlink(CTX, c"sub/inside.txt", top, c"link", ext())
+            .unwrap();
+        let target = fs.readlink(CTX, link.inode).unwrap();
+        assert_eq!(target, b"sub/inside.txt");
+        fs.unlink(CTX, top, c"link").unwrap();
 
         // Removed, and refused.
         fs.unlink(CTX, dir, c"node").unwrap();
