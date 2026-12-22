@@ -23,20 +23,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use libc::S_IFREG;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_ACCESS_INFORMATION, FILE_ALL_INFORMATION, FILE_CREATE, FILE_DIRECTORY_FILE,
+    FILE_ACCESS_INFORMATION, FILE_BASIC_INFORMATION, FILE_CREATE, FILE_DIRECTORY_FILE,
     FILE_DISPOSITION_DELETE, FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
     FILE_DISPOSITION_POSIX_SEMANTICS, FILE_FULL_EA_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION,
-    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
-    FILE_RENAME_REPLACE_IF_EXISTS, FILE_STAT_INFORMATION, FILE_STAT_LX_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation, FileAllInformation,
-    FileAttributeTagInformation, FileDispositionInformation, FileDispositionInformationEx,
-    FileFsFullSizeInformation, FileIdBothDirectoryInformation, FileLinkInformation,
-    FileRenameInformation, FileRenameInformationEx, FileStatInformation, FileStatLxInformation,
-    IO_REPARSE_TAG_LX_SYMLINK, LX_FILE_METADATA_HAS_GID, LX_FILE_METADATA_HAS_MODE,
-    LX_FILE_METADATA_HAS_UID, NtCreateFile, NtQueryDirectoryFile, NtQueryEaFile,
-    NtQueryInformationByName, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetEaFile,
-    NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
+    FILE_INTERNAL_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_BY_FILE_ID,
+    FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_STANDARD_INFORMATION, FILE_STAT_INFORMATION,
+    FILE_STAT_LX_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation,
+    FileAttributeTagInformation, FileBasicInformation, FileDispositionInformation,
+    FileDispositionInformationEx, FileFsFullSizeInformation, FileIdBothDirectoryInformation,
+    FileInternalInformation, FileLinkInformation, FileRenameInformation, FileRenameInformationEx,
+    FileStandardInformation, FileStatInformation, FileStatLxInformation, IO_REPARSE_TAG_LX_SYMLINK,
+    LX_FILE_METADATA_HAS_GID, LX_FILE_METADATA_HAS_MODE, LX_FILE_METADATA_HAS_UID, NtCreateFile,
+    NtQueryDirectoryFile, NtQueryEaFile, NtQueryInformationByName, NtQueryInformationFile,
+    NtQueryVolumeInformationFile, NtSetEaFile, NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_EAS_NOT_SUPPORTED,
@@ -742,15 +742,20 @@ fn query_information_by_name<T>(root: HANDLE, path: &Path, class: i32) -> io::Re
 }
 
 fn get_file_info_by_handle_compat(handle: HANDLE) -> io::Result<FileInfo> {
-    let mut all: FILE_ALL_INFORMATION = unsafe { mem::zeroed() };
-    // The trailing file name never fits; the fixed-size parts are still filled in.
-    let status = query_information(handle, &mut all, FileAllInformation);
-    if status < 0 && status != STATUS_BUFFER_OVERFLOW {
-        return Err(nt_status_to_io_error(status));
+    // Each on its own: FileAllInformation has the file's path too, and is refused to a process
+    // that may not traverse the directories above it.
+    fn query<T>(handle: HANDLE, class: i32) -> io::Result<T> {
+        // SAFETY: `T` is plain data, the structure `class` fills.
+        let mut info: T = unsafe { mem::zeroed() };
+        match query_information(handle, &mut info, class) {
+            status if status >= 0 => Ok(info),
+            status => Err(nt_status_to_io_error(status)),
+        }
     }
-
-    let basic = &all.BasicInformation;
-    let standard = &all.StandardInformation;
+    let basic: FILE_BASIC_INFORMATION = query(handle, FileBasicInformation)?;
+    let standard: FILE_STANDARD_INFORMATION = query(handle, FileStandardInformation)?;
+    let internal: FILE_INTERNAL_INFORMATION = query(handle, FileInternalInformation)?;
+    let access: FILE_ACCESS_INFORMATION = query(handle, FileAccessInformation)?;
     let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { mem::zeroed() };
     if basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         let status = query_information(handle, &mut tag_info, FileAttributeTagInformation);
@@ -760,7 +765,7 @@ fn get_file_info_by_handle_compat(handle: HANDLE) -> io::Result<FileInfo> {
     }
 
     Ok(FileInfo {
-        FileId: all.InternalInformation.IndexNumber,
+        FileId: internal.IndexNumber,
         CreationTime: basic.CreationTime,
         LastAccessTime: basic.LastAccessTime,
         LastWriteTime: basic.LastWriteTime,
@@ -770,7 +775,7 @@ fn get_file_info_by_handle_compat(handle: HANDLE) -> io::Result<FileInfo> {
         FileAttributes: basic.FileAttributes,
         ReparseTag: tag_info.ReparseTag,
         NumberOfLinks: standard.NumberOfLinks,
-        EffectiveAccess: all.AccessInformation.AccessFlags,
+        EffectiveAccess: access.AccessFlags,
     })
 }
 
@@ -4367,7 +4372,20 @@ mod tests {
     use std::os::windows::fs::symlink_file;
     use std::process;
 
-    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+    use windows_sys::Win32::Foundation::{ERROR_PRIVILEGE_NOT_HELD, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+    };
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
+        DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSID,
+        RevertToSelf, SE_PRIVILEGE_REMOVED, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TokenImpersonation,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetThreadToken,
+    };
 
     use super::*;
 
@@ -6628,5 +6646,365 @@ mod tests {
         }
         assert!(!share.base.join("made").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
+    }
+
+    /// The one SID a `Confined` thread is let through by, which no one else has.
+    const OWN_SID: &str = "S-1-0-1111-2222-3333-4444";
+
+    /// Has the calling thread, while it lives, go by a token without SeChangeNotifyPrivilege,
+    /// the right to traverse any directory, and restricted to `OWN_SID`: it reaches a file only
+    /// from a handle, and only where that SID was granted access.
+    struct Confined;
+
+    impl Confined {
+        fn new() -> Self {
+            let sid = own_sid();
+            let restricting = [SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: 0,
+            }];
+            let mut own: HANDLE = ptr::null_mut();
+            let mut token: HANDLE = ptr::null_mut();
+            let mut thread_token: HANDLE = ptr::null_mut();
+            let name: Vec<u16> = "SeChangeNotifyPrivilege\0".encode_utf16().collect();
+            // SAFETY: every pointer is to a live value of the type the call takes.
+            unsafe {
+                win(OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ALL_ACCESS,
+                    &mut own,
+                ));
+                let own = HandleGuard(own);
+                win(CreateRestrictedToken(
+                    own.as_raw(),
+                    DISABLE_MAX_PRIVILEGE,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    1,
+                    restricting.as_ptr(),
+                    &mut token,
+                ));
+                let token = HandleGuard(token);
+                let mut traverse = mem::zeroed();
+                win(LookupPrivilegeValueW(
+                    ptr::null(),
+                    name.as_ptr(),
+                    &mut traverse,
+                ));
+                let removed = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: traverse,
+                        Attributes: SE_PRIVILEGE_REMOVED,
+                    }],
+                };
+                win(AdjustTokenPrivileges(
+                    token.as_raw(),
+                    0,
+                    &removed,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ));
+                win(DuplicateTokenEx(
+                    token.as_raw(),
+                    TOKEN_ALL_ACCESS,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut thread_token,
+                ));
+                let thread_token = HandleGuard(thread_token);
+                win(SetThreadToken(ptr::null(), thread_token.as_raw()));
+                LocalFree(sid);
+            }
+            Self
+        }
+    }
+
+    impl Drop for Confined {
+        fn drop(&mut self) {
+            // SAFETY: the call takes nothing.
+            win(unsafe { RevertToSelf() });
+        }
+    }
+
+    fn win(result: i32) {
+        assert_ne!(result, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn own_sid() -> PSID {
+        let wide: Vec<u16> = OWN_SID.encode_utf16().chain([0]).collect();
+        let mut sid = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated, and `sid` receives an allocation of the call's.
+        win(unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) });
+        sid
+    }
+
+    /// Let `OWN_SID` read, change and delete the directory `path` and what is in it.
+    fn grant_own_sid(path: &Path) {
+        const MODIFY: u32 = 0x0013_01bf;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let sid = own_sid();
+        let (mut old, mut new) = (ptr::null_mut(), ptr::null_mut());
+        let mut descriptor = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated, and the calls allocate what they return.
+        unsafe {
+            let done = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut old,
+                ptr::null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(done, 0);
+            let mut entry: EXPLICIT_ACCESS_W = mem::zeroed();
+            entry.grfAccessPermissions = MODIFY;
+            entry.grfAccessMode = GRANT_ACCESS;
+            entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entry.Trustee.ptstrName = sid.cast();
+            assert_eq!(SetEntriesInAclW(1, &entry, old, &mut new), 0);
+            let done = SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new,
+                ptr::null_mut(),
+            );
+            assert_eq!(done, 0);
+            LocalFree(new.cast());
+            LocalFree(descriptor);
+            LocalFree(sid);
+        }
+    }
+
+    /// Every operation, by a thread that can open nothing by its full path. Only the path of a
+    /// file isn't told it.
+    #[test]
+    fn a_share_is_served_without_the_right_to_traverse() {
+        let share = Share::new("confined");
+        fs::write(share.root.join("a-long-host-name.txt"), b"host").unwrap();
+        fs::write(share.root.join("moved.txt"), b"moved").unwrap();
+        fs::create_dir(share.base.join("beside")).unwrap();
+        fs::write(share.base.join("beside").join("f"), b"beside").unwrap();
+        let junction = process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([share.root.join("junction"), share.base.join("beside")])
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        let short = short_name_of(&share.root.join("a-long-host-name.txt"));
+        grant_own_sid(&share.root);
+        let root = SharedRoot::open(&share.root).unwrap();
+
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                let _confined = Confined::new();
+                assert_eq!(
+                    fs::read(&share.outside).unwrap_err().raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED as i32),
+                    "a full path can be opened"
+                );
+                let config = Config {
+                    root_dir: share.root.clone(),
+                    root: Some(Arc::new(root)),
+                    ..Default::default()
+                };
+                let fs = PassthroughFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
+                fs.init(FsOptions::empty()).unwrap();
+                // Unmounted and mounted again.
+                fs.destroy();
+                fs.init(FsOptions::empty()).unwrap();
+                use_a_share(&share, &fs, short.as_deref());
+            });
+            if let Err(panic) = served.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
+
+        // From outside, the files are where the guest left them.
+        assert_eq!(
+            host_names(&share.root),
+            [
+                "a-long-host-name.txt",
+                "dir",
+                "junction",
+                "replaced",
+                "sub",
+                "swapped"
+            ]
+        );
+        assert_eq!(host_names(&share.root.join("dir")), ["linked"]);
+        assert_eq!(fs::read(share.root.join("replaced")).unwrap(), b"guest");
+        assert_eq!(fs::read(share.root.join("swapped")).unwrap(), b"replaced");
+    }
+
+    fn use_a_share(share: &Share, fs: &PassthroughFs, short: Option<&str>) {
+        let top = fuse::ROOT_ID;
+        let rw = libc::O_RDWR as u32;
+        let ext = Extensions::default;
+        let create = |parent, name: &CStr, data: &[u8]| {
+            let (entry, handle, _) = fs
+                .create(CTX, parent, name, 0o640, false, rw, 0, ext())
+                .unwrap();
+            let handle = handle.unwrap();
+            fs.write(
+                CTX,
+                entry.inode,
+                handle,
+                WriteData(data),
+                data.len() as u32,
+                0,
+                None,
+                false,
+                false,
+                0,
+            )
+            .unwrap();
+            (entry.inode, handle)
+        };
+        let release = |inode, handle| {
+            fs.release(CTX, inode, 0, handle, false, false, None)
+                .unwrap()
+        };
+        // The host tells only a process that may traverse where a file is.
+        let is_at = |inode, path: &str| match fs.host_path(inode) {
+            Ok(told) => assert_eq!(told, Some(PathBuf::from(path))),
+            Err(e) => refused(Err::<(), _>(e), eacces(), "a path was told"),
+        };
+
+        // Made, written, described and listed.
+        let (file, handle) = create(top, c"new", b"guest");
+        release(file, handle);
+        let dir = fs.mkdir(CTX, top, c"dir", 0o750, 0, ext()).unwrap().inode;
+        fs.mknod(CTX, dir, c"node", 0o600 | S_IFREG as u32, 0, 0, ext())
+            .unwrap();
+        let st = fs.getattr(CTX, file, None).unwrap().0;
+        assert_eq!((st.st_mode & 0o777, st.st_size), (0o640, 5));
+        let mut attr = st;
+        attr.st_mode = 0o600;
+        fs.setattr(CTX, file, attr, None, SetattrValid::MODE)
+            .unwrap();
+        assert_eq!(
+            fs.getattr(CTX, file, None).unwrap().0.st_mode & 0o777,
+            0o600
+        );
+        fs.setxattr(CTX, file, c"user.k", b"v", 0).unwrap();
+        assert_eq!(xattr(fs, file, c"user.k"), Some(b"v".to_vec()));
+        assert!(fs.statfs(CTX, file).unwrap().f_blocks > 0);
+        let listing = fs.opendir(CTX, dir, 0).unwrap().0.unwrap();
+        let mut names = Vec::new();
+        fs.readdir(CTX, dir, listing, 4096, 0, |entry| {
+            names.push(entry.name.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+        assert!(names.contains(&b"node".to_vec()), "{names:?}");
+        fs.releasedir(CTX, dir, 0, listing).unwrap();
+
+        // What a policy asks, in the host's case, of a name in the guest's.
+        let sub = fs.lookup(CTX, top, c"SUB").unwrap().inode;
+        let inside = fs.lookup(CTX, sub, c"Inside.TXT").unwrap().inode;
+        is_at(inside, "sub/inside.txt");
+        is_at(top, "");
+        assert_eq!(fs.host_node(inside).unwrap().nlink, 1);
+        assert!(fs.host_child(sub, c"inside.txt").unwrap().is_some());
+        assert!(fs.host_child(sub, c"gone").unwrap().is_none());
+
+        // Linked and renamed.
+        fs.link(CTX, file, dir, c"linked").unwrap();
+        refused(
+            fs.link(CTX, file, dir, c"node"),
+            io::Error::from_raw_os_error(linux_errno_raw(libc::EEXIST)),
+            "a link replaced a file",
+        );
+        fs.unlink(CTX, top, c"new").unwrap();
+        fs.rename(CTX, dir, c"linked", top, c"new", 0).unwrap();
+        is_at(file, "new");
+        refused(
+            fs.rename(
+                CTX,
+                top,
+                c"new",
+                dir,
+                c"node",
+                LINUX_RENAME_NOREPLACE as u32,
+            ),
+            io::Error::from_raw_os_error(linux_errno_raw(libc::EEXIST)),
+            "RENAME_NOREPLACE replaced a file",
+        );
+        fs.rename(
+            CTX,
+            top,
+            c"new",
+            dir,
+            c"free",
+            LINUX_RENAME_NOREPLACE as u32,
+        )
+        .unwrap();
+        fs.link(CTX, file, dir, c"linked").unwrap();
+        // Over a file the guest holds open.
+        let (open, handle) = create(top, c"replaced", b"replaced");
+        fs.rename(CTX, dir, c"free", top, c"replaced", 0).unwrap();
+        release(open, handle);
+        let (other, handle) = create(top, c"swapped", b"replaced");
+        release(other, handle);
+        for _ in 0..2 {
+            fs.rename(
+                CTX,
+                top,
+                c"swapped",
+                top,
+                c"moved.txt",
+                LINUX_RENAME_EXCHANGE as u32,
+            )
+            .unwrap();
+        }
+        is_at(other, "swapped");
+
+        // A symlink, where the host lets one be made without a privilege.
+        match fs.symlink(CTX, c"sub/inside.txt", top, c"link", ext()) {
+            Ok(link) => {
+                let target = fs.readlink(CTX, link.inode).unwrap();
+                assert_eq!(target, b"sub/inside.txt");
+                fs.unlink(CTX, top, c"link").unwrap();
+            }
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(linux_errno_raw(libc::EPERM)));
+                eprintln!("skipped: a symlink: this host asks for a privilege to make one");
+            }
+        }
+
+        // Removed, and refused.
+        fs.unlink(CTX, dir, c"node").unwrap();
+        fs.unlink(CTX, top, c"moved.txt").unwrap();
+        fs.mkdir(CTX, dir, c"empty", 0o755, 0, ext()).unwrap();
+        fs.rmdir(CTX, dir, c"empty").unwrap();
+        if let Some(short) = short {
+            let short = CString::new(short).unwrap();
+            assert!(
+                fs.lookup(CTX, top, &short).is_err(),
+                "a short name was found"
+            );
+            assert!(
+                fs.unlink(CTX, top, &short).is_err(),
+                "a short name was removed"
+            );
+        }
+        let junction = fs.lookup(CTX, top, c"junction").unwrap().inode;
+        assert!(
+            fs.lookup(CTX, junction, c"f").is_err(),
+            "a junction led out of the share"
+        );
+        assert!(share.outside.is_absolute() && fs::metadata(&share.outside).is_err());
     }
 }
