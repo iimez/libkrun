@@ -69,6 +69,17 @@ pub trait FsOpener: Send + Sync {
         flags: u32,
     ) -> Result<(), i32>;
 
+    /// Exchanges the names of two files or directories, both open with `DELETE`: `a` is at
+    /// `a_path` and gets `b_path`, and the other way round. Any name in between is the
+    /// implementation's to choose, and to undo if it fails.
+    fn exchange(
+        &self,
+        a: BorrowedHandle<'_>,
+        a_path: &Path,
+        b: BorrowedHandle<'_>,
+        b_path: &Path,
+    ) -> Result<(), i32>;
+
     /// The path the file with the ID `id` has now, in the case the file system keeps and with no
     /// 8.3 name in it: any one of a file with several. `None` if it has none in the share, as it
     /// was removed or moved out. Asked only for a policy.

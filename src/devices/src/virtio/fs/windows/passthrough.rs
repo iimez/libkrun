@@ -1890,6 +1890,38 @@ fn rename_entry(handle: HANDLE, root: Root, new: &Path) -> io::Result<()> {
     }
 }
 
+/// Exchange the names of the entries open as `old` and `new`, which are at `old_path` and
+/// `new_path`.
+fn exchange_entries(
+    root: Root,
+    old: HANDLE,
+    old_path: &Path,
+    new: HANDLE,
+    new_path: &Path,
+) -> io::Result<()> {
+    if let Some(opener) = root.opener {
+        // SAFETY: the caller has both open.
+        let (old, new) = unsafe {
+            (
+                BorrowedHandle::borrow_raw(old),
+                BorrowedHandle::borrow_raw(new),
+            )
+        };
+        return opener
+            .exchange(old, old_path, new, new_path)
+            .map_err(opener_error);
+    }
+    // Atomic exchange is not natively supported by the base Win32 API without TxF;
+    // emulate via a temporary file exchange sequence, on files both open before it.
+    let tmp = new_path.with_extension(".__exchange_tmp__");
+    rename_entry(new, root, &tmp)?;
+    if let Err(e) = rename_entry(old, root, new_path) {
+        let _ = rename_entry(new, root, new_path); // Rollback
+        return Err(e);
+    }
+    rename_entry(new, root, old_path)
+}
+
 /// Remove the entry at `path`, itself and not what a symlink there leads to.
 fn remove_entry(root: Root, path: &Path) -> io::Result<()> {
     set_delete_disposition(open_entry(root, path, DELETE)?.as_raw())
@@ -3745,17 +3777,10 @@ impl FileSystem for PassthroughFs {
 
         // RENAME_EXCHANGE (Swap two files)
         if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
-            // Atomic exchange is not natively supported by the base Win32 API without TxF;
-            // emulate via a temporary file exchange sequence, on files both open before it.
-            let tmp = new_path.with_extension(".__exchange_tmp__");
             let new = open_to_rename(&new_path)?;
             let old = open_to_rename(&old_path)?;
-            rename_entry(new.as_raw(), root, &tmp).map_err(win_err_to_linux)?;
-            if let Err(e) = rename_entry(old.as_raw(), root, &new_path) {
-                let _ = rename_entry(new.as_raw(), root, &new_path); // Rollback
-                return Err(win_err_to_linux(e));
-            }
-            rename_entry(new.as_raw(), root, &old_path).map_err(win_err_to_linux)?;
+            exchange_entries(root, old.as_raw(), &old_path, new.as_raw(), &new_path)
+                .map_err(win_err_to_linux)?;
             self.update_paths_after_rename(&[(&old_path, &new_path), (&new_path, &old_path)]);
             return Ok(());
         }
@@ -4755,14 +4780,7 @@ mod tests {
             call: impl FnOnce(Root) -> io::Result<T> + Send,
         ) -> Result<T, i32> {
             self.asked.lock().unwrap().push(asked);
-            let text = path.to_str().unwrap();
-            assert!(
-                text.is_empty()
-                    || text
-                        .split('\\')
-                        .all(|name| !["", ".", ".."].contains(&name) && !name.contains(['/', ':'])),
-                "{text} isn't relative to the root"
-            );
+            assert_relative(path);
             let refusal = self.refusal.load(Ordering::SeqCst);
             if refusal != 0 {
                 return Err(refusal);
@@ -4790,6 +4808,17 @@ mod tests {
                     .unwrap()
             })
         }
+    }
+
+    fn assert_relative(path: &Path) {
+        let text = path.to_str().unwrap();
+        assert!(
+            text.is_empty()
+                || text
+                    .split('\\')
+                    .all(|name| !["", ".", ".."].contains(&name) && !name.contains(['/', ':'])),
+            "{text} isn't relative to the root"
+        );
     }
 
     fn how_of(how: &FsOpen) -> OpenFlags {
@@ -4857,6 +4886,20 @@ mod tests {
         ) -> Result<(), i32> {
             self.answer(format!("name {}", path.display()), path, |root| {
                 name_by_handle(file.as_raw_handle(), root, path, class, flags)
+            })
+        }
+
+        fn exchange(
+            &self,
+            a: BorrowedHandle<'_>,
+            a_path: &Path,
+            b: BorrowedHandle<'_>,
+            b_path: &Path,
+        ) -> Result<(), i32> {
+            let asked = format!("exchange {} {}", a_path.display(), b_path.display());
+            assert_relative(b_path);
+            self.answer(asked, a_path, |root| {
+                exchange_entries(root, a.as_raw_handle(), a_path, b.as_raw_handle(), b_path)
             })
         }
 
@@ -5013,6 +5056,10 @@ mod tests {
         count("rename", [2, 8]);
         fs.rename(CTX, sub, c"moved", sub, c"node", 0).unwrap();
         count("rename over a file", [2, 8]);
+        let exchange = LINUX_RENAME_EXCHANGE as u32;
+        fs.rename(CTX, sub, c"node", sub, c"linked", exchange)
+            .unwrap();
+        count("exchange", [3, 9]);
         fs.unlink(CTX, sub, c"node").unwrap();
         count("unlink", [1, 4]);
         fs.rmdir(CTX, sub, c"dir").unwrap();
@@ -5113,6 +5160,12 @@ mod tests {
                     fs.rename(CTX, sub, c"inside.txt", top, c"up", 0),
                     expected(),
                     "rename",
+                );
+                let exchange = LINUX_RENAME_EXCHANGE as u32;
+                refused(
+                    fs.rename(CTX, sub, c"inside.txt", top, c"sub", exchange),
+                    expected(),
+                    "exchange",
                 );
                 refused(fs.host_path(file), expected(), "path");
                 // A policy is told of a file that isn't there, or that it can't be told.
