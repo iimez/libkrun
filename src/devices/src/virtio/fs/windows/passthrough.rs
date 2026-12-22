@@ -505,6 +505,10 @@ fn refuse_short_name(root: HANDLE, dir: &Path, name: &[u8]) -> io::Result<()> {
 /// Asked of the directory, not of the entry: the path of an open file can only be read by a
 /// process that may traverse every directory above it.
 fn own_entry(dir: HANDLE, name: &str) -> io::Result<Option<String>> {
+    // The call would take these for wildcards; no name has one.
+    if name.contains(['*', '?', '<', '>', '"']) {
+        return Err(io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32));
+    }
     let mut wide: Vec<u16> = name.encode_utf16().collect();
     let byte_len = mem::size_of_val(wide.as_slice()) as u16;
     let pattern = UNICODE_STRING {
@@ -6646,6 +6650,18 @@ mod tests {
         }
         assert!(!share.base.join("made").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
+    }
+
+    #[test]
+    fn a_name_is_not_taken_for_a_pattern() {
+        let share = Share::new("pattern");
+        let fs = share.served();
+        let top = fs.inode_data(fuse::ROOT_ID).unwrap();
+        let root = fs.open_inode_for_ea(&top, FILE_LIST_DIRECTORY).unwrap();
+        assert_eq!(own_entry(root.as_raw(), "SUB").unwrap(), Some("sub".into()));
+        for name in ["*", "su?", "<", "sub>", "\""] {
+            assert!(own_entry(root.as_raw(), name).is_err(), "{name}");
+        }
     }
 
     /// The one SID a `Confined` thread is let through by, which no one else has.
