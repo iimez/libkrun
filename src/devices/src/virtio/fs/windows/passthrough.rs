@@ -7,7 +7,7 @@ pub use super::super::{CachePolicy, PermissionSemantics};
 use core::ffi::c_void;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::mem::{self, ManuallyDrop};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -27,34 +27,35 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DISPOSITION_DELETE, FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
     FILE_DISPOSITION_POSIX_SEMANTICS, FILE_FULL_EA_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION,
     FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_STAT_INFORMATION,
-    FILE_STAT_LX_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation,
-    FileAllInformation, FileAttributeTagInformation, FileDispositionInformation,
-    FileDispositionInformationEx, FileIdBothDirectoryInformation, FileRenameInformation,
-    FileStatInformation, FileStatLxInformation, IO_REPARSE_TAG_LX_SYMLINK,
-    LX_FILE_METADATA_HAS_GID, LX_FILE_METADATA_HAS_MODE, LX_FILE_METADATA_HAS_UID, NtCreateFile,
-    NtQueryDirectoryFile, NtQueryEaFile, NtQueryInformationByName, NtQueryInformationFile,
-    NtSetEaFile, NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
+    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_STAT_INFORMATION, FILE_STAT_LX_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation, FileAllInformation,
+    FileAttributeTagInformation, FileDispositionInformation, FileDispositionInformationEx,
+    FileFsFullSizeInformation, FileIdBothDirectoryInformation, FileLinkInformation,
+    FileRenameInformation, FileRenameInformationEx, FileStatInformation, FileStatLxInformation,
+    IO_REPARSE_TAG_LX_SYMLINK, LX_FILE_METADATA_HAS_GID, LX_FILE_METADATA_HAS_MODE,
+    LX_FILE_METADATA_HAS_UID, NtCreateFile, NtQueryDirectoryFile, NtQueryEaFile,
+    NtQueryInformationByName, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetEaFile,
+    NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_EAS_NOT_SUPPORTED, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_EAS_ON_FILE,
-    STATUS_NO_MORE_FILES, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_IMPLEMENTED,
-    STATUS_NOT_SUPPORTED, UNICODE_STRING,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_EAS_NOT_SUPPORTED,
+    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+    STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NONEXISTENT_EA_ENTRY,
+    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileBasicInfo,
-    FileEndOfFileInfo, FindClose, FindFirstFileW, GetDiskFreeSpaceExW, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, GetVolumePathNameW, SetFileInformationByHandle,
-    VOLUME_NAME_NONE, VOLUME_NAME_NT, WIN32_FIND_DATAW,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_EA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, FileBasicInfo, FileEndOfFileInfo, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, SetFileInformationByHandle, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
-use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 use windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS;
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -98,6 +99,10 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
 const FILE_CREATED: usize = 2;
+// A symlink's reparse data says its target is relative to the link.
+const SYMLINK_FLAG_RELATIVE: u32 = 1;
+// The most a reparse point holds after its tag and length.
+const MAX_REPARSE_DATA_LEN: usize = 16 * 1024 - 8;
 
 const S_ISUID: u32 = 0o04_000;
 const S_IXGRP: u32 = 0o00_010;
@@ -140,9 +145,7 @@ impl Drop for HandleGuard {
 }
 
 /// Removes the entry created at `path` when dropped before `keep`, so a failure after the
-/// host entry was created leaves nothing the guest was never told about. `remove_file`
-/// removes a file or a file symlink, and `remove_dir` the directory or directory symlink
-/// it refuses.
+/// host entry was created leaves nothing the guest was never told about.
 struct CreatedEntry {
     path: PathBuf,
     remove: bool,
@@ -178,7 +181,7 @@ impl CreatedEntry {
 impl Drop for CreatedEntry {
     fn drop(&mut self) {
         if self.remove {
-            let _ = fs::remove_file(&self.path).or_else(|_| fs::remove_dir(&self.path));
+            let _ = remove_entry(&self.path);
         }
     }
 }
@@ -229,7 +232,6 @@ struct InodeData {
     // Never a request's parent nor opened: Windows follows a symlink anywhere in a path.
     is_symlink: bool,
     path: RwLock<Arc<PathBuf>>,
-    wide_path: RwLock<Arc<Vec<u16>>>,
     refcount: AtomicU64,
     // Set once a write has dropped `security.capability` and the suid/sgid bits, so the
     // guest's kill-priv flag on every later write costs no host I/O. Only this server
@@ -266,14 +268,9 @@ impl InodeData {
         Arc::clone(&self.path.read().unwrap())
     }
 
-    fn get_wide_path(&self) -> Arc<Vec<u16>> {
-        Arc::clone(&self.wide_path.read().unwrap())
-    }
-
     fn update_path_if_changed(&self, new_path: &Path) {
         if **self.path.read().unwrap() != *new_path {
             *self.path.write().unwrap() = Arc::new(new_path.to_path_buf());
-            *self.wide_path.write().unwrap() = Arc::new(path_to_wide(new_path));
         }
     }
 }
@@ -370,13 +367,6 @@ impl Default for Config {
     }
 }
 
-fn path_to_wide(p: &Path) -> Vec<u16> {
-    p.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
 /// Put a path under the `\\?\` prefix that makes Win32 take it verbatim. The shared directory
 /// is stored this way so that a call taking a path, such as `rename` or `link`, reaches the
 /// entry a name spells: Win32 otherwise drops the dots and spaces that end a path, while
@@ -451,28 +441,73 @@ fn refuse_short_name(path: &Path, name: &[u8]) -> io::Result<()> {
     if !is_short_name_shape(name) {
         return Ok(());
     }
-    let wide = path_to_wide(path);
-    let mut found = mem::MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
-    // SAFETY: `wide` is NUL-terminated, and the call writes one structure into `found`.
-    let search = unsafe { FindFirstFileW(wide.as_ptr(), found.as_mut_ptr()) };
-    if search == INVALID_HANDLE_VALUE {
-        // Nothing has that name, as its own or a short one.
+    let Some(dir) = path.parent() else {
         return Ok(());
-    }
-    // SAFETY: the search is open, and closed once.
-    unsafe { FindClose(search) };
-    // SAFETY: the call succeeded and filled it in.
-    let found = unsafe { found.assume_init() };
-    let len = found
-        .cFileName
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(found.cFileName.len());
-    let own = String::from_utf16_lossy(&found.cFileName[..len]);
+    };
+    let own = open_handle(
+        dir,
+        &OpenFlags {
+            desired_access: FILE_LIST_DIRECTORY,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE,
+        },
+    )
+    .map(HandleGuard)
+    .and_then(|dir| own_entry(dir.as_raw(), &String::from_utf8_lossy(name)));
+    // Nothing has that name, as its own or a short one.
+    let Ok(Some(own)) = own else {
+        return Ok(());
+    };
     if own.as_bytes().eq_ignore_ascii_case(name) {
         return Ok(());
     }
     Err(io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT)))
+}
+
+/// The name the directory open as `dir` keeps for its entry `name`, in its own case and never an
+/// 8.3 short one. `None` if it has no such entry.
+///
+/// Asked of the directory, not of the entry: the path of an open file can only be read by a
+/// process that may traverse every directory above it.
+fn own_entry(dir: HANDLE, name: &str) -> io::Result<Option<String>> {
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let byte_len = mem::size_of_val(wide.as_slice()) as u16;
+    let pattern = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: wide.as_mut_ptr(),
+    };
+    // One entry with the longest name there is, aligned for it.
+    let mut buf = [0u64; 128];
+    let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
+    // SAFETY: the handle is open, and the call writes at most the size of `buf` to it.
+    let status = unsafe {
+        NtQueryDirectoryFile(
+            dir,
+            ptr::null_mut(),
+            None,
+            ptr::null(),
+            &mut iosb,
+            buf.as_mut_ptr() as *mut c_void,
+            mem::size_of_val(&buf) as u32,
+            FileIdBothDirectoryInformation,
+            true,
+            &pattern,
+            true,
+        )
+    };
+    match status {
+        STATUS_NO_SUCH_FILE | STATUS_NO_MORE_FILES => return Ok(None),
+        status if status < 0 => return Err(nt_status_to_io_error(status)),
+        _ => {}
+    }
+    // SAFETY: the call filled in one entry, its name after it in the same buffer.
+    let own = unsafe {
+        let entry = buf.as_ptr() as *const FILE_ID_BOTH_DIR_INFORMATION;
+        let name = ptr::addr_of!((*entry).FileName) as *const u16;
+        slice::from_raw_parts(name, (*entry).FileNameLength as usize / 2)
+    };
+    Ok(Some(String::from_utf16_lossy(own)))
 }
 
 /// Refuse a symlink target that resolves outside the shared directory from a link made `depth`
@@ -523,6 +558,18 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
 }
 
 type FileInfo = FILE_STAT_INFORMATION;
+
+/// `FILE_FS_FULL_SIZE_INFORMATION`: a volume's size and room, in allocation units.
+#[repr(C)]
+#[derive(Default)]
+struct FileFsFullSize {
+    total_units: i64,
+    /// Left for this user, whose quota may be less than what's free.
+    caller_available_units: i64,
+    available_units: i64,
+    sectors_per_unit: u32,
+    bytes_per_sector: u32,
+}
 
 /// `(uid, gid, mode)` as stored for an entry.
 type OverrideStat = (Option<u32>, Option<u32>, Option<u32>);
@@ -910,6 +957,113 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
     Ok(buffer[8..8 + data_len].to_vec())
 }
 
+/// The target of the Windows symlink or junction open as `handle`, as it's stored.
+fn read_link_by_handle(handle: HANDLE) -> io::Result<String> {
+    let mut buffer = [0u8; 16384];
+    let mut returned = 0u32;
+    // SAFETY: the call writes at most the size of `buffer` to it.
+    let result = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buffer.as_mut_ptr() as *mut _,
+            buffer.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let data = &buffer[..returned as usize];
+    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "Truncated reparse point");
+    let half = |at: usize| {
+        let bytes = data.get(at..at + 2).ok_or_else(malformed)?;
+        Ok::<_, io::Error>(u16::from_le_bytes([bytes[0], bytes[1]]) as usize)
+    };
+    let tag = data.get(..4).ok_or_else(malformed)?;
+    // The names follow the tag, the length, four offsets and lengths and, in a symlink, flags.
+    let names = match u32::from_le_bytes(tag.try_into().unwrap()) {
+        IO_REPARSE_TAG_SYMLINK => 20,
+        IO_REPARSE_TAG_MOUNT_POINT => 16,
+        _ => return Err(io::Error::other("Unsupported reparse point type")),
+    };
+    let start = names + half(8)?;
+    let target = data.get(start..start + half(10)?).ok_or_else(malformed)?;
+    let target: Vec<u16> = target
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    let target = String::from_utf16_lossy(&target);
+    // An absolute one is kept as the NT path of what Win32 calls by its drive or its server.
+    Ok(match target.strip_prefix(r"\??\UNC\") {
+        Some(server) => format!(r"\\{server}"),
+        None => target.strip_prefix(r"\??\").unwrap_or(&target).to_owned(),
+    })
+}
+
+/// Make a Windows symlink to a file at `link`, to `target`, a relative path. It needs the right to
+/// make symlinks, as `CreateSymbolicLinkW` does, or Windows in developer mode.
+fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    let target: Vec<u8> = target
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // The offsets and lengths of two names, the flags, and the name shown and the one followed.
+    let len = 12 + 2 * target.len();
+    if len > MAX_REPARSE_DATA_LEN {
+        return Err(io::Error::from_raw_os_error(
+            ERROR_FILENAME_EXCED_RANGE as i32,
+        ));
+    }
+    let mut data = Vec::with_capacity(8 + len);
+    data.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+    let size = target.len() as u16;
+    for half in [len as u16, 0, size, size, 0, size] {
+        data.extend_from_slice(&half.to_le_bytes());
+    }
+    data.extend_from_slice(&SYMLINK_FLAG_RELATIVE.to_le_bytes());
+    data.extend_from_slice(&target);
+    data.extend_from_slice(&target);
+
+    let handle = HandleGuard(open_handle(
+        link,
+        &OpenFlags {
+            desired_access: FILE_WRITE_ATTRIBUTES | DELETE,
+            create_disposition: FILE_CREATE,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_NON_DIRECTORY_FILE,
+        },
+    )?);
+    let mut returned = 0u32;
+    // SAFETY: the call reads `data` and writes nothing back.
+    let result = unsafe {
+        DeviceIoControl(
+            handle.as_raw(),
+            FSCTL_SET_REPARSE_POINT,
+            data.as_ptr() as *const _,
+            data.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        let e = io::Error::last_os_error();
+        // An empty file otherwise, which the guest didn't ask for.
+        let _ = set_delete_disposition(handle.as_raw());
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The ownership and mode the WSL metadata extended attributes of `lx` hold, if any.
 fn lx_metadata(lx: &FILE_STAT_LX_INFORMATION) -> Option<OverrideStat> {
     let has = |flag| lx.LxFlags & flag != 0;
@@ -1135,15 +1289,7 @@ fn parse_ea_entries(eas: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// Open the entry at `path` for extended attribute access, not the entry a symlink there
 /// names: a symlink's xattrs are its own.
 fn open_for_ea(path: &Path, desired_access: u32) -> io::Result<HandleGuard> {
-    open_handle(
-        path,
-        &OpenFlags {
-            desired_access,
-            create_disposition: FILE_OPEN,
-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-        },
-    )
-    .map(HandleGuard)
+    open_entry(path, desired_access)
 }
 
 /// Set the extended attributes `eas` of the entry at `path`.
@@ -1435,43 +1581,12 @@ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::R
     }
     // Before the open, which may create, truncate or delete what the name reaches.
     if is_short_name_shape(name.to_bytes()) {
-        let flags = OpenFlags {
-            desired_access: FILE_READ_ATTRIBUTES,
-            create_disposition: FILE_OPEN,
-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-        };
-        match nt_open_relative(parent_handle, name, &flags) {
-            Ok(found) => {
-                let found = HandleGuard(found);
-                if !has_own_name(found.as_raw(), name.to_bytes())? {
-                    return Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32));
-                }
-            }
-            Err(e) if is_missing(&e) => {}
-            Err(e) => return Err(e),
+        let own = own_entry(parent_handle, &name.to_string_lossy())?;
+        if own.is_some_and(|own| !own.as_bytes().eq_ignore_ascii_case(name.to_bytes())) {
+            return Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32));
         }
     }
     nt_open_relative(parent_handle, name, flags)
-}
-
-/// Whether the entry open as `handle` has `name` as its own name, not only as its 8.3 short one.
-fn has_own_name(handle: HANDLE, name: &[u8]) -> io::Result<bool> {
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: the handle is open, and the call writes at most `buf.len()` units to `buf`.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
-        )
-    } as usize;
-    if n == 0 || n >= buf.len() {
-        return Err(io::Error::last_os_error());
-    }
-    let path = String::from_utf16_lossy(&buf[..n]);
-    let own = path.rsplit('\\').next().unwrap_or("");
-    Ok(own.as_bytes().eq_ignore_ascii_case(name))
 }
 
 /// `NtCreateFile` of `name` relative to `parent_handle`, as given.
@@ -1547,17 +1662,22 @@ fn duplicate_handle(handle: HANDLE) -> io::Result<HANDLE> {
     }
 }
 
-/// Give the entry `handle` names the name `path`, which must not exist.
-fn rename_by_handle(handle: HANDLE, path: &Path) -> io::Result<()> {
+/// Give the entry open as `handle` the name `path`: instead of its own, or for
+/// `FileLinkInformation`, whose structure is the same, as another. `flags` are
+/// `FileRenameInformationEx`'s; the other classes know only `FILE_RENAME_REPLACE_IF_EXISTS`.
+fn name_by_handle(handle: HANDLE, path: &Path, class: i32, flags: u32) -> io::Result<()> {
     let name = path_to_nt_wide(path);
     let name = &name[..name.len() - 1];
     let offset = mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     let len = offset + mem::size_of_val(name);
-    // Words of u64 keep the buffer aligned for the structure.
-    let mut buf = vec![0u64; len.div_ceil(mem::size_of::<u64>())];
+    // Words of u64 keep the buffer aligned for the structure, and hold at least all of it.
+    let size = len.max(mem::size_of::<FILE_RENAME_INFORMATION>());
+    let mut buf = vec![0u64; size.div_ceil(mem::size_of::<u64>())];
     let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
-    // Zeroed, the buffer already asks not to replace and holds no root directory.
+    // SAFETY: the buffer holds the structure and the name after it. The other classes read the
+    // flags' first byte as whether to replace.
     unsafe {
+        (*info).Anonymous.Flags = flags;
         (*info).FileNameLength = mem::size_of_val(name) as u32;
         ptr::copy_nonoverlapping(
             name.as_ptr(),
@@ -1571,8 +1691,8 @@ fn rename_by_handle(handle: HANDLE, path: &Path) -> io::Result<()> {
             handle,
             &mut iosb,
             buf.as_ptr() as *const c_void,
-            len as u32,
-            FileRenameInformation,
+            size as u32,
+            class,
         )
     };
     if status >= 0 {
@@ -1580,6 +1700,50 @@ fn rename_by_handle(handle: HANDLE, path: &Path) -> io::Result<()> {
     } else {
         Err(nt_status_to_io_error(status))
     }
+}
+
+/// Give the entry `handle` names the name `path`, which must not exist.
+fn rename_by_handle(handle: HANDLE, path: &Path) -> io::Result<()> {
+    name_by_handle(handle, path, FileRenameInformation, 0)
+}
+
+/// Rename the entry at `old` to `new`, itself and not what a symlink there leads to. As
+/// `std::fs::rename`, which takes only full paths: `new` is replaced if it's there, also when it
+/// is read-only or open elsewhere, as far as POSIX semantics allow it.
+fn rename_entry(old: &Path, new: &Path) -> io::Result<()> {
+    let handle = open_entry(old, DELETE | FILE_READ_ATTRIBUTES)?;
+    let replace = FILE_RENAME_REPLACE_IF_EXISTS;
+    match name_by_handle(handle.as_raw(), new, FileRenameInformation, replace) {
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => name_by_handle(
+            handle.as_raw(),
+            new,
+            FileRenameInformationEx,
+            replace | FILE_RENAME_POSIX_SEMANTICS,
+        )
+        .map_err(|posix| match posix.raw_os_error() {
+            Some(code) if code == ERROR_DIR_NOT_EMPTY as i32 => posix,
+            _ => e,
+        }),
+        result => result,
+    }
+}
+
+/// Remove the entry at `path`, itself and not what a symlink there leads to.
+fn remove_entry(path: &Path) -> io::Result<()> {
+    set_delete_disposition(open_entry(path, DELETE)?.as_raw())
+}
+
+/// Open the entry at `path` itself, not what a symlink there leads to.
+fn open_entry(path: &Path, desired_access: u32) -> io::Result<HandleGuard> {
+    open_handle(
+        path,
+        &OpenFlags {
+            desired_access,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        },
+    )
+    .map(HandleGuard)
 }
 
 /// Mark an open handle for deletion, with POSIX semantics where the volume
@@ -1879,7 +2043,7 @@ impl PassthroughFs {
             .unwrap_or((None, None, None))
     }
 
-    /// Rename `old_path` over `new_path`, an entry of `newdir`, after `fs::rename` was
+    /// Rename `old_path` over `new_path`, an entry of `newdir`, after `rename_entry` was
     /// refused. Returns `Ok(false)`, having changed nothing, unless `new_path` names a file
     /// the guest holds open.
     ///
@@ -2195,7 +2359,6 @@ impl PassthroughFs {
                         is_symlink: file_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                             && file_info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT,
                         path: RwLock::new(Arc::new(child_path.to_path_buf())),
-                        wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
                         refcount: AtomicU64::new(1),
                         privs_dropped: AtomicBool::new(false),
                         override_stat: Mutex::new(None),
@@ -2569,7 +2732,6 @@ impl FileSystem for PassthroughFs {
                 is_mount_point: false,
                 is_symlink: false,
                 path: RwLock::new(Arc::new(root_path.clone())),
-                wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
                 refcount: AtomicU64::new(2),
                 privs_dropped: AtomicBool::new(false),
                 override_stat: Mutex::new(None),
@@ -2609,38 +2771,36 @@ impl FileSystem for PassthroughFs {
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
         let data = self.inode_data(inode)?;
-        let wide_path = data.get_wide_path();
-
-        // Dynamically size the buffer based on the input path.
-        // Add +1 to safely handle cases like "C:" expanding to "C:\"
-        let mut volume_root = vec![0u16; wide_path.len() + 1];
-        // Resolve any input path down to its absolute host volume
-        // GetDiskFreeSpaceExW only expects a directory but on linux we could
-        // execute commands on simple files (e.g. df -h file)
-        // which would fail if we directly call GetDiskFreeSpaceExW
-        let vol_ok = unsafe {
-            GetVolumePathNameW(
-                wide_path.as_ptr(),
-                volume_root.as_mut_ptr(),
-                volume_root.len() as u32,
+        let flags = OpenFlags {
+            desired_access: FILE_READ_ATTRIBUTES,
+            create_disposition: FILE_OPEN,
+            // A junction's volume is the one it leads to; a symlink is never followed.
+            create_options: if data.is_symlink {
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT
+            } else {
+                FILE_SYNCHRONOUS_IO_NONALERT
+            },
+        };
+        let handle = HandleGuard(self.open_inode(&data, &flags).map_err(win_err_to_linux)?);
+        let mut size = FileFsFullSize::default();
+        let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
+        // SAFETY: the handle is open, and the call fills in the structure of `size`'s class.
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                handle.as_raw(),
+                &mut iosb,
+                &mut size as *mut _ as *mut c_void,
+                mem::size_of::<FileFsFullSize>() as u32,
+                FileFsFullSizeInformation,
             )
         };
-
-        let fallback_buffer;
-        let path_to_query = if vol_ok != 0 {
-            volume_root.as_ptr()
-        } else {
-            fallback_buffer = path_to_wide(&self.cfg.root_dir);
-            fallback_buffer.as_ptr()
-        };
-
-        let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(path_to_query, &mut free_avail, &mut total, &mut total_free)
-        };
-        if ok == 0 {
-            return Err(win_err_to_linux(io::Error::last_os_error()));
+        if status < 0 {
+            return Err(win_err_to_linux(nt_status_to_io_error(status)));
         }
+        let unit = size.sectors_per_unit as u64 * size.bytes_per_sector as u64;
+        let total = size.total_units as u64 * unit;
+        let free_avail = size.caller_available_units as u64 * unit;
+        let total_free = size.available_units as u64 * unit;
 
         let bsize: u64 = 4096;
         Ok(bindings::statvfs64 {
@@ -3133,10 +3293,9 @@ impl FileSystem for PassthroughFs {
 
         let mut buf = match read_lx_symlink_by_handle(handle.as_raw()) {
             Ok(buf) => buf,
-            _ => {
-                let target = fs::read_link(&*path).map_err(win_err_to_linux)?;
-                target.to_string_lossy().into_owned().into_bytes()
-            }
+            _ => read_link_by_handle(handle.as_raw())
+                .map_err(win_err_to_linux)?
+                .into_bytes(),
         };
 
         // Convert Windows path formatting back to a Linux-friendly format.
@@ -3155,15 +3314,13 @@ impl FileSystem for PassthroughFs {
     }
 
     /*
-     * Current implementation relies on standard Windows symlink APIs,
-     * which enforce host-side path validation.
+     * Current implementation makes a Windows symlink, as mklink does.
      *
      * The Limitation is that absolute paths from the guest (e.g., "/etc/passwd") are treated as drive-relative
      * on Windows, so they are refused with EINVAL.
      *
      * TODO:
-     * To support true absolute guest symlinks, we need to bypass the Win32 API
-     * and manually set an IO_REPARSE_TAG_LX_SYMLINK reparse point using
+     * To support true absolute guest symlinks, we need to set an IO_REPARSE_TAG_LX_SYMLINK reparse point using
      * DeviceIoControl. This will allow storing arbitrary Linux-style paths
      * without host-side resolution.
      */
@@ -3187,12 +3344,9 @@ impl FileSystem for PassthroughFs {
         check_symlink_target(linkname, depth)?;
         let target = cstr_to_path(linkname);
 
-        // Windows requires knowing if a symlink target is a file or a directory.
-        // FUSE doesn't provide this distinction upfront, so we try file first,
-        // and safely fall back to directory if it fails.
-        std::os::windows::fs::symlink_file(&target, &link_path)
-            .or_else(|_| std::os::windows::fs::symlink_dir(&target, &link_path))
-            .map_err(win_err_to_linux)?;
+        // Windows requires knowing if a symlink target is a file or a directory, which FUSE
+        // doesn't say: it's made one to a file.
+        create_symlink(&target, &link_path).map_err(win_err_to_linux)?;
         let cleanup = CreatedEntry::new(&link_path);
 
         if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
@@ -3347,33 +3501,27 @@ impl FileSystem for PassthroughFs {
             // Atomic exchange is not natively supported by the base Win32 API without TxF;
             // emulate via a temporary file exchange sequence.
             let tmp = new_path.with_extension(".__exchange_tmp__");
-            fs::rename(&new_path, &tmp).map_err(win_err_to_linux)?;
-            if let Err(e) = fs::rename(&old_path, &new_path) {
-                let _ = fs::rename(&tmp, &new_path); // Rollback
+            rename_entry(&new_path, &tmp).map_err(win_err_to_linux)?;
+            if let Err(e) = rename_entry(&old_path, &new_path) {
+                let _ = rename_entry(&tmp, &new_path); // Rollback
                 return Err(win_err_to_linux(e));
             }
-            fs::rename(&tmp, &old_path).map_err(win_err_to_linux)?;
+            rename_entry(&tmp, &old_path).map_err(win_err_to_linux)?;
             self.update_paths_after_rename(&[(&old_path, &new_path), (&new_path, &old_path)]);
             return Ok(());
         }
 
         // RENAME_NOREPLACE (Strictly do not overwrite)
         if (flags as i32 & LINUX_RENAME_NOREPLACE) != 0 {
-            use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-
-            let old_wide = path_to_wide(&old_path);
-            let new_wide = path_to_wide(&new_path);
-
-            // MoveFileW inherently fails atomically if the target exists
-            let res = unsafe { MoveFileW(old_wide.as_ptr(), new_wide.as_ptr()) };
-            if res == 0 {
-                return Err(win_err_to_linux(io::Error::last_os_error()));
-            }
+            // Fails atomically if the target exists.
+            open_entry(&old_path, DELETE | FILE_READ_ATTRIBUTES)
+                .and_then(|old| rename_by_handle(old.as_raw(), &new_path))
+                .map_err(win_err_to_linux)?;
             self.update_paths_after_rename(&[(&old_path, &new_path)]);
             return Ok(());
         }
 
-        if let Err(e) = fs::rename(&old_path, &new_path) {
+        if let Err(e) = rename_entry(&old_path, &new_path) {
             // A file the guest holds open is refused as the target.
             if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
                 return Err(win_err_to_linux(e));
@@ -3400,11 +3548,15 @@ impl FileSystem for PassthroughFs {
         let existing = self.inode_path(inode)?;
         let new_path = child_path(self.parent_path(newparent)?.as_path(), newname)?;
 
-        // Note: fs::hard_link wraps CreateHardLinkW. If the target already exists,
-        // it fails with an error that win_err_to_linux perfectly maps to EEXIST.
+        // If the target already exists, it fails with an error that win_err_to_linux
+        // maps to EEXIST.
         // Because NTFS shares MFT records for hard links, the existing metadata
         // is natively shared with the new link!
-        fs::hard_link(&*existing, &new_path).map_err(win_err_to_linux)?;
+        open_entry(&existing, FILE_WRITE_ATTRIBUTES)
+            .and_then(|existing| {
+                name_by_handle(existing.as_raw(), &new_path, FileLinkInformation, 0)
+            })
+            .map_err(win_err_to_linux)?;
         self.do_lookup(&ctx, newparent, newname)
     }
 
@@ -4225,6 +4377,7 @@ impl HostNodes for PassthroughFs {
 mod tests {
     use std::env;
     use std::ffi::CString;
+    use std::fs;
     use std::io::{Read, Write};
     use std::os::windows::fs::FileExt;
     use std::os::windows::fs::symlink_file;
@@ -6364,7 +6517,8 @@ mod tests {
     /// The 8.3 short name NTFS gives a file, if this volume makes them.
     fn short_name_of(path: &Path) -> Option<String> {
         use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
-        let wide = path_to_wide(path);
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
         let mut buf = vec![0u16; 1024];
         // SAFETY: `wide` is NUL-terminated, and the call writes at most `buf.len()` units.
         let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
