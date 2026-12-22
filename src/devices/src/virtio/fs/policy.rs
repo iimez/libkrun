@@ -10,7 +10,7 @@
 // - `forget`, `release`, `releasedir`, `removemapping`, `init`, `destroy`: housekeeping; refusing
 //   them would only leak.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -111,7 +111,8 @@ pub enum FsVerdict {
 /// the device's worker, or the guest's vCPU for a request on a synchronous queue, which the
 /// vCPU waits for. So it should return quickly, and it may run on several threads at once. The
 /// embedder may change what it decides at any time, through state of its own: each request is
-/// decided when it arrives.
+/// decided when it arrives. A request is denied with `EACCES`, whatever the policy says, if the
+/// host fails to tell what the policy asks about its files.
 ///
 /// A policy that needs longer to decide returns [`FsVerdict::Defer`], keeps the request's
 /// [`id`](FsRequest::id) and [`deferral`](FsRequest::deferral), and calls
@@ -289,6 +290,7 @@ pub struct FsObject<'a> {
     parent: OnceCell<Option<HostNode>>,
     path: OnceCell<Option<PathBuf>>,
     entry: OnceCell<Option<CString>>,
+    unidentified: Cell<bool>,
 }
 
 impl<'a> FsObject<'a> {
@@ -300,20 +302,37 @@ impl<'a> FsObject<'a> {
             parent: OnceCell::new(),
             path: OnceCell::new(),
             entry: OnceCell::new(),
+            unidentified: Cell::new(false),
         }
     }
 
+    /// Whether the host failed to tell what the policy asked for so far: `node()`, `parent()` or
+    /// `path()` was then `None` for a file that may well be there. Such a request fails with
+    /// `EACCES` whatever the policy says, unless it denies it with another error itself.
+    pub fn unidentified(&self) -> bool {
+        self.unidentified.get()
+    }
+
+    /// The answer to a question about a file, `None` with the failure kept if there's none. No
+    /// such file is an answer.
+    fn identified(&self, node: io::Result<Option<HostNode>>) -> Option<HostNode> {
+        node.unwrap_or_else(|e| {
+            if e.raw_os_error() != linux_errno::enoent().raw_os_error() {
+                debug!("virtio-fs policy: can't identify a file: {e}");
+                self.unidentified.set(true);
+            }
+            None
+        })
+    }
+
     /// The host file: the one the node ID stands for, or the one at the name now, if any. It
-    /// is `None` for a name that is about to be created.
+    /// is `None` for a name that is about to be created, and where the host can't tell, which
+    /// [`unidentified`](Self::unidentified) says.
     pub fn node(&self) -> Option<HostNode> {
         *self.node.get_or_init(|| {
-            match self.place {
+            self.identified(match self.place {
                 Place::Node(inode) => self.nodes.host_node(inode).map(Some),
                 Place::Entry { parent, name } => self.nodes.host_child(parent, name),
-            }
-            .unwrap_or_else(|e| {
-                debug!("virtio-fs policy: can't identify a file: {e}");
-                None
             })
         })
     }
@@ -325,7 +344,7 @@ impl<'a> FsObject<'a> {
         };
         *self
             .parent
-            .get_or_init(|| self.nodes.host_node(parent).ok())
+            .get_or_init(|| self.identified(self.nodes.host_node(parent).map(Some)))
     }
 
     /// The name in its directory, when the object is a name.
@@ -366,6 +385,7 @@ impl<'a> FsObject<'a> {
                 };
                 path.unwrap_or_else(|e| {
                     debug!("virtio-fs policy: can't find the path of a file: {e}");
+                    self.unidentified.set(true);
                     None
                 })
             })
@@ -528,7 +548,16 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle> + HostNodes> PolicyFs<T> {
             xattr_name,
             deferrals: &self.deferrals,
         };
-        match self.policy.check(&request) {
+        let verdict = self.policy.check(&request);
+        // The policy decided without knowing what the request is about: it may have taken a file
+        // it protects for a new name.
+        let unidentified = |object: &FsObject| object.unidentified();
+        if !matches!(verdict, FsVerdict::Deny(_))
+            && (unidentified(&request.object) || request.target.as_ref().is_some_and(unidentified))
+        {
+            return Err(linux_errno::eacces());
+        }
+        match verdict {
             FsVerdict::Allow => Ok(()),
             FsVerdict::Deny(errno) if errno > 0 => Err(io::Error::from_raw_os_error(errno)),
             FsVerdict::Deny(_) => Err(linux_errno::eacces()),
@@ -1379,6 +1408,152 @@ pub(crate) mod tests {
             *paths.read().unwrap(),
             [Some("dir/moved".into()), Some("dir/sub".into()), None]
         );
+    }
+
+    /// A host that fails every question about the node IDs in `failing` with an errno.
+    struct Failing {
+        failing: Vec<Inode>,
+        errno: i32,
+    }
+
+    impl Failing {
+        fn answer<T>(&self, inode: Inode, answer: T) -> io::Result<T> {
+            match self.failing.contains(&inode) {
+                true => Err(io::Error::from_raw_os_error(self.errno)),
+                false => Ok(answer),
+            }
+        }
+    }
+
+    impl HostNodes for Failing {
+        fn host_node(&self, inode: Inode) -> io::Result<HostNode> {
+            let node = HostNode {
+                dev: 1,
+                ino: inode,
+                mnt_id: None,
+                mode: 0o100644,
+                nlink: 1,
+            };
+            self.answer(inode, node)
+        }
+
+        fn host_child(&self, parent: Inode, _name: &CStr) -> io::Result<Option<HostNode>> {
+            self.answer(parent, None)
+        }
+
+        fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+            self.answer(inode, Some(PathBuf::from("path")))
+        }
+    }
+
+    /// Serves nothing: only what the policy's filesystem does before is tested.
+    impl FileSystem for Failing {
+        type Inode = Inode;
+        type Handle = Handle;
+    }
+
+    #[test]
+    fn a_request_on_what_the_host_cant_identify_is_denied() {
+        const EIO: i32 = 5;
+        const ENOENT: i32 = 2;
+        const EACCES: i32 = 13;
+        const FILE: Inode = 2;
+        const DIR: Inode = 3;
+        const OTHER: Inode = 4;
+        type Ask = fn(&FsRequest);
+        let object_node: Ask = |r| assert_eq!(r.object().node(), None);
+        let object_parent: Ask = |r| assert_eq!(r.object().parent(), None);
+        let object_path: Ask = |r| assert_eq!(r.object().path(), None);
+        let target_node: Ask = |r| assert_eq!(r.target().unwrap().node(), None);
+        let target_parent: Ask = |r| assert_eq!(r.target().unwrap().parent(), None);
+        let target_path: Ask = |r| assert_eq!(r.target().unwrap().path(), None);
+        let nothing: Ask = |_| {};
+        let what_is_known: Ask = |r| {
+            r.object().name();
+            r.object().entry();
+        };
+
+        let node = Place::Node(FILE);
+        let entry = Place::Entry {
+            parent: DIR,
+            name: c"name",
+        };
+        let away = Some(Place::Entry {
+            parent: OTHER,
+            name: c"away",
+        });
+        let check = |failing: Inode, errno, object, target, ask: Ask, verdict| {
+            let failing = Failing {
+                failing: vec![failing],
+                errno,
+            };
+            let unidentified = Arc::new(AtomicBool::new(false));
+            let seen = unidentified.clone();
+            let rules = Rules(
+                RwLock::new(Box::new(move |r: &FsRequest| {
+                    ask(r);
+                    let failed =
+                        r.object().unidentified() || r.target().is_some_and(|t| t.unidentified());
+                    seen.store(failed, Ordering::SeqCst);
+                    verdict
+                })),
+                AtomicBool::new(true),
+            );
+            let fs = PolicyFs::new(
+                failing,
+                Arc::new(rules),
+                Arc::new(Deferrals::new().unwrap()),
+            );
+            let result = fs.check(ctx(), FsOp::Rename, 0, object, target);
+            (result, unidentified.load(Ordering::SeqCst))
+        };
+        let denied = |(result, unidentified): (io::Result<()>, bool), errno: i32| {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+            assert!(unidentified);
+        };
+
+        for verdict in [FsVerdict::Allow, FsVerdict::Defer] {
+            denied(check(FILE, EIO, node, None, object_node, verdict), EACCES);
+            denied(check(FILE, EIO, node, None, object_path, verdict), EACCES);
+            for ask in [object_node, object_parent, object_path] {
+                denied(check(DIR, EIO, entry, away, ask, verdict), EACCES);
+            }
+            for ask in [target_node, target_parent, target_path] {
+                denied(check(OTHER, EIO, entry, away, ask, verdict), EACCES);
+            }
+        }
+        // What the policy denies itself has its error.
+        let deny = FsVerdict::Deny(REFUSED);
+        denied(check(FILE, EIO, node, None, object_node, deny), REFUSED);
+
+        // Only what it asked for counts, and a file that isn't there is an answer.
+        for (errno, ask) in [
+            (EIO, nothing),
+            (EIO, what_is_known),
+            (ENOENT, object_node),
+            (ENOENT, object_parent),
+        ] {
+            let (result, unidentified) = check(DIR, errno, entry, away, ask, FsVerdict::Allow);
+            result.unwrap();
+            assert!(!unidentified);
+        }
+    }
+
+    #[test]
+    fn a_file_removed_meanwhile_is_one_without_links() {
+        let share = Share::new("removed");
+        let nodes = Arc::new(RwLock::new(Vec::new()));
+        let record = nodes.clone();
+        share.rule(move |request| {
+            let object = request.object();
+            let seen = (object.node().map(|node| node.nlink), object.unidentified());
+            record.write().unwrap().push(seen);
+            FsVerdict::Allow
+        });
+        let file = share.inode("file");
+        fs::remove_file(share.dir.join("file")).unwrap();
+        let _ = share.fs.open(ctx(), file, false, O_RDONLY as u32);
+        assert_eq!(*nodes.read().unwrap(), [(Some(0), false)]);
     }
 
     // Linux's readlink of /proc/self/fd says " (deleted)"; macOS's F_GETPATH has no such suffix.
