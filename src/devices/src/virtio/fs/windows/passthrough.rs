@@ -1690,15 +1690,14 @@ fn rename_by_handle(handle: HANDLE, root: HANDLE, path: &Path) -> io::Result<()>
     name_by_handle(handle, root, path, FileRenameInformation, 0)
 }
 
-/// Rename the entry at `old` to `new`, both beneath `root`, itself and not what a symlink there leads to. As
-/// `std::fs::rename`, which takes only full paths: `new` is replaced if it's there, also when it
-/// is read-only or open elsewhere, as far as POSIX semantics allow it.
-fn rename_entry(root: HANDLE, old: &Path, new: &Path) -> io::Result<()> {
-    let handle = open_entry(root, old, DELETE | FILE_READ_ATTRIBUTES)?;
+/// Rename the entry open as `handle` to `new` beneath `root`. As `std::fs::rename`, which takes
+/// only full paths: `new` is replaced if it's there, also when it is read-only or open elsewhere,
+/// as far as POSIX semantics allow it.
+fn rename_entry(handle: HANDLE, root: HANDLE, new: &Path) -> io::Result<()> {
     let replace = FILE_RENAME_REPLACE_IF_EXISTS;
-    match name_by_handle(handle.as_raw(), root, new, FileRenameInformation, replace) {
+    match name_by_handle(handle, root, new, FileRenameInformation, replace) {
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => name_by_handle(
-            handle.as_raw(),
+            handle,
             root,
             new,
             FileRenameInformationEx,
@@ -3480,32 +3479,39 @@ impl FileSystem for PassthroughFs {
         let old_path = child_path(root, &self.parent_path(olddir)?, oldname)?;
         let new_path = child_path(root, &self.parent_path(newdir)?, newname)?;
 
+        let open_to_rename = |path: &Path| {
+            open_entry(root, path, DELETE | FILE_READ_ATTRIBUTES).map_err(win_err_to_linux)
+        };
+
         // RENAME_EXCHANGE (Swap two files)
         if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
             // Atomic exchange is not natively supported by the base Win32 API without TxF;
-            // emulate via a temporary file exchange sequence.
+            // emulate via a temporary file exchange sequence, on files both open before it.
             let tmp = new_path.with_extension(".__exchange_tmp__");
-            rename_entry(root, &new_path, &tmp).map_err(win_err_to_linux)?;
-            if let Err(e) = rename_entry(root, &old_path, &new_path) {
-                let _ = rename_entry(root, &tmp, &new_path); // Rollback
+            let new = open_to_rename(&new_path)?;
+            let old = open_to_rename(&old_path)?;
+            rename_entry(new.as_raw(), root, &tmp).map_err(win_err_to_linux)?;
+            if let Err(e) = rename_entry(old.as_raw(), root, &new_path) {
+                let _ = rename_entry(new.as_raw(), root, &new_path); // Rollback
                 return Err(win_err_to_linux(e));
             }
-            rename_entry(root, &tmp, &old_path).map_err(win_err_to_linux)?;
+            rename_entry(new.as_raw(), root, &old_path).map_err(win_err_to_linux)?;
             self.update_paths_after_rename(&[(&old_path, &new_path), (&new_path, &old_path)]);
             return Ok(());
         }
 
+        let old = open_to_rename(&old_path)?;
         // RENAME_NOREPLACE (Strictly do not overwrite)
         if (flags as i32 & LINUX_RENAME_NOREPLACE) != 0 {
             // Fails atomically if the target exists.
-            open_entry(root, &old_path, DELETE | FILE_READ_ATTRIBUTES)
-                .and_then(|old| rename_by_handle(old.as_raw(), root, &new_path))
-                .map_err(win_err_to_linux)?;
+            rename_by_handle(old.as_raw(), root, &new_path).map_err(win_err_to_linux)?;
             self.update_paths_after_rename(&[(&old_path, &new_path)]);
             return Ok(());
         }
 
-        if let Err(e) = rename_entry(root, &old_path, &new_path) {
+        let renamed = rename_entry(old.as_raw(), root, &new_path);
+        drop(old);
+        if let Err(e) = renamed {
             // A file the guest holds open is refused as the target.
             if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
                 return Err(win_err_to_linux(e));
