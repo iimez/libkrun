@@ -141,6 +141,12 @@ impl HandleGuard {
     fn as_raw(&self) -> HANDLE {
         self.0
     }
+
+    fn into_raw(self) -> HANDLE {
+        let handle = self.0;
+        mem::forget(self);
+        handle
+    }
 }
 
 impl Drop for HandleGuard {
@@ -768,6 +774,15 @@ fn query_information_by_name<T>(root: HANDLE, path: &Path, class: i32) -> io::Re
         | STATUS_NOT_SUPPORTED
         | STATUS_INVALID_PARAMETER
         | STATUS_INVALID_DEVICE_REQUEST => Ok(None),
+        status => Err(nt_status_to_io_error(status)),
+    }
+}
+
+/// Whether `handle` is open on the file with the ID `file_index`.
+fn is_file(handle: HANDLE, file_index: u64) -> io::Result<bool> {
+    let mut id = FILE_INTERNAL_INFORMATION { IndexNumber: 0 };
+    match query_information(handle, &mut id, FileInternalInformation) {
+        status if status >= 0 => Ok(id.IndexNumber as u64 == file_index),
         status => Err(nt_status_to_io_error(status)),
     }
 }
@@ -2091,14 +2106,49 @@ impl PassthroughFs {
         Ok(self.parent_data(inode)?.get_path())
     }
 
-    /// Open an inode by file ID when it lives on the root's volume, by path
-    /// otherwise.
+    /// Open the existing file `data` is: by its ID when it lives on the root's volume, or else by
+    /// the path it was last at, if that still leads to it.
+    ///
+    /// The path may lead elsewhere since, for one to a link the guest put there: what that leads
+    /// to isn't opened, nor another file. Fails as refused, not as missing, where the ID is and
+    /// the path no longer leads to the file: it's there.
     fn open_inode(&self, data: &InodeData, flags: &OpenFlags) -> io::Result<HANDLE> {
+        let root = self.root.as_raw();
+        let flags = OpenFlags {
+            create_disposition: FILE_OPEN,
+            ..*flags
+        };
+        let mut refused = None;
         if data.volume_serial == self.root_volume_serial {
-            open_by_id(self.root.as_raw(), data.file_index, flags)
-                .or_else(|_| open_handle(self.root.as_raw(), &data.get_path(), flags))
-        } else {
-            open_handle(self.root.as_raw(), &data.get_path(), flags)
+            match open_by_id(root, data.file_index, &flags) {
+                Err(e) if is_denied(&e) => refused = Some(e),
+                Err(_) => {}
+                opened => return opened,
+            }
+        }
+        // A junction leads to another directory, with an ID of its own.
+        let follows = data.is_mount_point && flags.create_options & FILE_OPEN_REPARSE_POINT == 0;
+        let by_path = OpenFlags {
+            create_options: match follows {
+                true => flags.create_options,
+                false => flags.create_options | FILE_OPEN_REPARSE_POINT,
+            },
+            ..flags
+        };
+        let opened = open_handle(root, &data.get_path(), &by_path)
+            .map(HandleGuard)
+            .and_then(
+                |opened| match follows || is_file(opened.as_raw(), data.file_index)? {
+                    true => Ok(opened.into_raw()),
+                    false => Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32)),
+                },
+            );
+        match (opened, refused) {
+            (Err(_), Some(refused)) => {
+                LAST_STATUS.set(STATUS_ACCESS_DENIED);
+                Err(refused)
+            }
+            (opened, _) => opened,
         }
     }
 
@@ -4399,33 +4449,8 @@ fn final_path(handle: HANDLE) -> io::Result<Option<PathBuf>> {
 
 impl PassthroughFs {
     /// The entry of `data` itself, as the server reaches it, opened to read its attributes.
-    ///
-    /// Its directory lets the process open it by its path, but not by its ID, which leads to it
-    /// through no directory. So where the ID is refused and the path doesn't lead to the file any
-    /// more, it's there and can't be told: that is the refusal, not a missing file.
     fn open_host_node(&self, data: &InodeData) -> io::Result<HandleGuard> {
-        let mut refused = None;
-        if data.volume_serial == self.root_volume_serial {
-            match open_by_id(self.root.as_raw(), data.file_index, &TO_IDENTIFY) {
-                Ok(handle) => return Ok(HandleGuard(handle)),
-                Err(e) if is_denied(&e) => refused = Some(e),
-                Err(_) => {}
-            }
-        }
-        let by_path = open_handle(self.root.as_raw(), &data.get_path(), &TO_IDENTIFY);
-        let by_path = by_path.map(HandleGuard);
-        let Some(refused) = refused else {
-            return by_path;
-        };
-        match by_path {
-            Ok(handle)
-                if get_file_info_by_handle_compat(handle.as_raw())?.FileId as u64
-                    == data.file_index =>
-            {
-                Ok(handle)
-            }
-            _ => Err(refused),
-        }
+        self.open_inode(data, &TO_IDENTIFY).map(HandleGuard)
     }
 }
 
@@ -6905,6 +6930,43 @@ mod tests {
         }
         assert!(!share.base.join("made").exists());
         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
+    }
+
+    /// A guest that names an inode it removed, after putting something else at its path: a link
+    /// that leads out of the share from where it was moved to, or another file.
+    #[test]
+    fn a_removed_file_is_not_what_took_its_path() {
+        let share = Share::new("path-taken");
+        fs::create_dir(share.root.join("dir")).unwrap();
+        fs::write(share.root.join("file"), b"mine").unwrap();
+        let fs = share.served();
+        let top = fuse::ROOT_ID;
+        let sub = fs.lookup(CTX, top, c"sub").unwrap().inode;
+        let dir = fs.lookup(CTX, top, c"dir").unwrap().inode;
+        let file = fs.lookup(CTX, top, c"file").unwrap().inode;
+        fs.symlink(CTX, c"..", sub, c"link", Extensions::default())
+            .unwrap();
+        fs.rmdir(CTX, top, c"dir").unwrap();
+        fs.unlink(CTX, top, c"file").unwrap();
+        fs.rename(CTX, sub, c"link", top, c"dir", 0).unwrap();
+        fs::write(share.root.join("file"), b"other").unwrap();
+
+        let gone = || io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT));
+        let listing = fs.opendir(CTX, dir, 0).unwrap().0.unwrap();
+        let mut names = Vec::new();
+        let listed = fs.readdir(CTX, dir, listing, 4096, 0, |entry| {
+            names.push(String::from_utf8_lossy(entry.name).into_owned());
+            Ok(1)
+        });
+        refused(listed, gone(), &format!("{names:?} was listed"));
+        for flags in [
+            0,
+            libc::O_RDWR as u32,
+            (LINUX_O_CREAT | LINUX_O_TRUNC) as u32,
+        ] {
+            refused(fs.open(CTX, file, false, flags), gone(), "it was opened");
+        }
+        assert_eq!(fs::read(share.root.join("file")).unwrap(), b"other");
     }
 
     #[test]
