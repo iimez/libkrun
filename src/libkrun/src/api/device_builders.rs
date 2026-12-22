@@ -1042,6 +1042,52 @@ impl DynamicShares {
     }
 }
 
+/// Directories the embedder has open already.
+#[cfg(all(windows, not(any(feature = "tee", feature = "aws-nitro"))))]
+impl DynamicShares {
+    /// As [`add`](Self::add), with the directory already open as `dir`, for a process that can't
+    /// open it by its path: nothing is opened or looked up by `host_path`, which is only what
+    /// messages call it.
+    ///
+    /// `dir` needs the right to read the directory's attributes (`FILE_READ_ATTRIBUTES`) and no
+    /// other: what is in it is opened with this process's rights. Returns
+    /// `ConfigurationError::InvalidArg` for a bad or taken name, or if `dir` is not a directory
+    /// or is a symlink or junction itself.
+    pub fn add_open(
+        &self,
+        name: &str,
+        host_path: &Path,
+        dir: std::os::windows::io::OwnedHandle,
+    ) -> Result<(), ConfigurationError> {
+        self.add_open_share(name, host_path, dir, false)
+    }
+
+    /// As [`add_open`](Self::add_open), and every write to the directory is refused with `EROFS`.
+    pub fn add_open_read_only(
+        &self,
+        name: &str,
+        host_path: &Path,
+        dir: std::os::windows::io::OwnedHandle,
+    ) -> Result<(), ConfigurationError> {
+        self.add_open_share(name, host_path, dir, true)
+    }
+
+    fn add_open_share(
+        &self,
+        name: &str,
+        host_path: &Path,
+        dir: std::os::windows::io::OwnedHandle,
+        read_only: bool,
+    ) -> Result<(), ConfigurationError> {
+        self.inner
+            .add_open(name, host_path, dir, read_only)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOTDIR) => dynamic_share_error("dir", e),
+                _ => dynamic_share_error("name", e),
+            })
+    }
+}
+
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 fn dynamic_share_error(argument: &'static str, e: io::Error) -> ConfigurationError {
     match e.raw_os_error() {

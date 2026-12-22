@@ -6,6 +6,8 @@ use std::io;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -101,11 +103,41 @@ impl DynamicShares {
     /// what is in it: an entry, like a share of its own, needs no right to read the directory's
     /// entries.
     pub fn add(&self, name: &str, host_path: &Path, read_only: bool) -> io::Result<()> {
-        let name = share_name(name)?;
-        let mut list = self.list.lock().unwrap();
-        if list.shares.contains_key(&name) {
-            return Err(io::Error::from_raw_os_error(libc::EEXIST));
-        }
+        self.insert(name, || {
+            Self::reach(host_path)?;
+            Ok(ShareConfig {
+                #[cfg(windows)]
+                root: passthrough::SharedRoot::open(host_path).ok().map(Arc::new),
+                host_path: host_path.to_path_buf(),
+                read_only,
+            })
+        })
+    }
+
+    /// As [`add`](Self::add), with the directory already open as `dir`, for a process that can't
+    /// open it by its path. The share is served from `dir`, which needs the right to read the
+    /// directory's attributes and no other; `host_path` is only what messages call it, and
+    /// nothing is opened or looked up by it. Fails with `ENOTDIR` if `dir` is a file, and also
+    /// if it's a symlink or a junction itself.
+    #[cfg(windows)]
+    pub fn add_open(
+        &self,
+        name: &str,
+        host_path: &Path,
+        dir: OwnedHandle,
+        read_only: bool,
+    ) -> io::Result<()> {
+        self.insert(name, || {
+            Ok(ShareConfig {
+                root: Some(Arc::new(passthrough::SharedRoot::from_handle(dir)?)),
+                host_path: host_path.to_path_buf(),
+                read_only,
+            })
+        })
+    }
+
+    /// Fail unless `host_path` is a directory this process can reach.
+    fn reach(host_path: &Path) -> io::Result<()> {
         // As an errno on every host, so the caller can tell a missing directory from a bad name.
         let meta = std::fs::metadata(host_path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => io::Error::from_raw_os_error(libc::ENOENT),
@@ -114,12 +146,21 @@ impl DynamicShares {
         if !meta.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        let config = ShareConfig {
-            #[cfg(windows)]
-            root: passthrough::SharedRoot::open(host_path).ok().map(Arc::new),
-            host_path: host_path.to_path_buf(),
-            read_only,
-        };
+        Ok(())
+    }
+
+    /// Add what `config` gives under `name`, if the name is a valid and free one.
+    fn insert(
+        &self,
+        name: &str,
+        config: impl FnOnce() -> io::Result<ShareConfig>,
+    ) -> io::Result<()> {
+        let name = share_name(name)?;
+        let mut list = self.list.lock().unwrap();
+        if list.shares.contains_key(&name) {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        let config = config()?;
         if let Some(shares) = list.served.upgrade() {
             shares.attach(name.clone(), &config)?;
         }
@@ -1395,6 +1436,67 @@ mod tests {
         assert_eq!(errno(shares.add("f", &file, false)), libc::ENOTDIR);
         let missing = a.0.join("missing");
         assert_eq!(errno(shares.add("m", &missing, false)), libc::ENOENT);
+    }
+
+    /// The entry at `path` open with the right to read its attributes, itself if it's a link.
+    #[cfg(windows)]
+    fn open_attributes(path: &Path) -> OwnedHandle {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap()
+            .into()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_directory_is_served_without_its_path() {
+        let (a, b) = (TestDir::new("open-a"), TestDir::new("open-b"));
+        let nowhere = Path::new(r"Q:\nowhere\at all");
+        let shares = DynamicShares::new();
+        shares
+            .add_open("before", nowhere, open_attributes(a.path()), false)
+            .unwrap();
+        let fs = mounted(&shares);
+        shares
+            .add_open("after", nowhere, open_attributes(b.path()), true)
+            .unwrap();
+        shares.add("path", a.path(), false).unwrap();
+        assert_eq!(
+            root_names(&fs, false),
+            [".", "..", "after", "before", "path"]
+        );
+        for (name, data) in [("before", b"open-a"), ("after", b"open-b")] {
+            let dir = lookup(&fs, fuse::ROOT_ID, name).unwrap();
+            let file = lookup(&fs, dir.inode, "file").unwrap().inode;
+            let handle = fs.open(ctx(), file, false, O_RDONLY).unwrap().0.unwrap();
+            assert_eq!(read_file(&fs, file, handle), data);
+        }
+        let read_only = lookup(&fs, fuse::ROOT_ID, "after").unwrap().inode;
+        let file = lookup(&fs, read_only, "file").unwrap().inode;
+        assert_eq!(
+            errno(fs.open(ctx(), file, false, O_WRONLY)),
+            linux_errno::erofs().raw_os_error().unwrap()
+        );
+
+        // The same checks as by a path.
+        let add = |name, path: &Path| shares.add_open(name, nowhere, open_attributes(path), false);
+        assert_eq!(errno(add("a/b", a.path())), libc::EINVAL);
+        assert_eq!(errno(add("after", a.path())), libc::EEXIST);
+        assert_eq!(errno(add("f", &a.0.join("file"))), libc::ENOTDIR);
+        let junction = a.0.join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&junction, b.path()])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(errno(add("j", &junction)), libc::ENOTDIR);
     }
 
     #[test]

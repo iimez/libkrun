@@ -12,7 +12,7 @@ use std::io;
 use std::mem::{self, ManuallyDrop};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
@@ -1794,6 +1794,18 @@ impl SharedRoot {
             return Err(linux_error(io::Error::other(
                 "Reparse point detected — path is not safe",
             )));
+        }
+        Ok(Self(root))
+    }
+
+    /// The directory open as `dir`, with at least the right to read its attributes. Fails with
+    /// `ENOTDIR` if it's a file or a reparse point.
+    pub fn from_handle(dir: OwnedHandle) -> io::Result<Self> {
+        let root = HandleGuard(dir.into_raw_handle());
+        let info = get_file_info_by_handle(root.as_raw())?;
+        let kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        if info.FileAttributes & kind != FILE_ATTRIBUTE_DIRECTORY {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         Ok(Self(root))
     }
