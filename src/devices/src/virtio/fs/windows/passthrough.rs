@@ -5,6 +5,7 @@
 use super::super::inode_alloc::InodeAllocator;
 pub use super::super::{CachePolicy, PermissionSemantics};
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsString};
 use std::fs::File;
@@ -41,10 +42,11 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_EAS_NOT_SUPPORTED,
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NO_EAS_ON_FILE, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NONEXISTENT_EA_ENTRY,
-    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED,
+    STATUS_BUFFER_OVERFLOW, STATUS_DELETE_PENDING, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_EAS_ON_FILE,
+    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_IMPLEMENTED,
+    STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -240,7 +242,28 @@ fn nt_name(root: HANDLE, path: &Path) -> Vec<u16> {
     name
 }
 
+thread_local! {
+    /// The status this thread's last error was made from. Several have the Win32 code
+    /// ERROR_ACCESS_DENIED: also a file being deleted, or a read-only one that can't be.
+    static LAST_STATUS: Cell<NTSTATUS> = const { Cell::new(0) };
+}
+
+/// Whether `e`, the error an open on this thread just failed with, is the file's access control
+/// list refusing this process.
+fn is_denied(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        && LAST_STATUS.get() == STATUS_ACCESS_DENIED
+}
+
+/// Whether `e`, the error an open on this thread just failed with, is that the file was deleted
+/// and is only waiting for its last handle to close.
+fn is_being_deleted(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        && LAST_STATUS.get() == STATUS_DELETE_PENDING
+}
+
 fn nt_status_to_io_error(status: NTSTATUS) -> io::Error {
+    LAST_STATUS.set(status);
     let win32_err = unsafe { RtlNtStatusToDosErrorNoTeb(status) };
     io::Error::from_raw_os_error(win32_err as i32)
 }
@@ -1466,6 +1489,25 @@ struct OpenFlags {
     create_options: u32,
 }
 
+impl OpenFlags {
+    /// The access to ask for: a handle for synchronous I/O needs SYNCHRONIZE as well.
+    fn access(&self) -> u32 {
+        match self.create_options & FILE_SYNCHRONOUS_IO_NONALERT {
+            0 => self.desired_access,
+            _ => self.desired_access | SYNCHRONIZE,
+        }
+    }
+}
+
+/// Opens an entry itself to ask what it is. The right to list a directory gives this much of
+/// everything in it, and no more: SYNCHRONIZE is the entry's own to give. So the handle is not
+/// one for synchronous I/O, which the calls that query a file's information don't need.
+const TO_IDENTIFY: OpenFlags = OpenFlags {
+    desired_access: FILE_READ_ATTRIBUTES,
+    create_disposition: FILE_OPEN,
+    create_options: FILE_OPEN_REPARSE_POINT,
+};
+
 fn parse_linux_open_flags(linux_flags: i32, writeback: bool) -> OpenFlags {
     let mut access = 0u32;
     let mut disposition = FILE_OPEN;
@@ -1531,7 +1573,7 @@ fn open_handle_reporting_creation(
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            flags.desired_access | SYNCHRONIZE,
+            flags.access(),
             &name.attributes,
             &mut iosb,
             std::ptr::null(),
@@ -1576,7 +1618,7 @@ fn open_by_id(root_handle: HANDLE, file_index: u64, flags: &OpenFlags) -> io::Re
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            flags.desired_access | SYNCHRONIZE,
+            flags.access(),
             &oa,
             &mut iosb,
             std::ptr::null(),
@@ -4264,18 +4306,13 @@ impl PassthroughFs {
                 }
                 // The file system can't answer by name: open the entry instead.
                 Ok(None) => {}
-                Err(e) if is_missing(&e) => return Ok(None),
+                Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(None),
                 Err(e) => return Err(e),
             }
         }
-        let flags = OpenFlags {
-            desired_access: FILE_READ_ATTRIBUTES,
-            create_disposition: FILE_OPEN,
-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-        };
-        let handle = match open_handle(self.root.as_raw(), path, &flags) {
+        let handle = match open_handle(self.root.as_raw(), path, &TO_IDENTIFY) {
             Ok(handle) => HandleGuard(handle),
-            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let info = get_file_info_by_handle_compat(handle.as_raw())?;
@@ -4313,13 +4350,33 @@ fn final_path(handle: HANDLE) -> io::Result<Option<PathBuf>> {
 
 impl PassthroughFs {
     /// The entry of `data` itself, as the server reaches it, opened to read its attributes.
+    ///
+    /// Its directory lets the process open it by its path, but not by its ID, which leads to it
+    /// through no directory. So where the ID is refused and the path doesn't lead to the file any
+    /// more, it's there and can't be told: that is the refusal, not a missing file.
     fn open_host_node(&self, data: &InodeData) -> io::Result<HandleGuard> {
-        let flags = OpenFlags {
-            desired_access: FILE_READ_ATTRIBUTES,
-            create_disposition: FILE_OPEN,
-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        let mut refused = None;
+        if data.volume_serial == self.root_volume_serial {
+            match open_by_id(self.root.as_raw(), data.file_index, &TO_IDENTIFY) {
+                Ok(handle) => return Ok(HandleGuard(handle)),
+                Err(e) if is_denied(&e) => refused = Some(e),
+                Err(_) => {}
+            }
+        }
+        let by_path = open_handle(self.root.as_raw(), &data.get_path(), &TO_IDENTIFY);
+        let by_path = by_path.map(HandleGuard);
+        let Some(refused) = refused else {
+            return by_path;
         };
-        Ok(HandleGuard(self.open_inode(data, &flags)?))
+        match by_path {
+            Ok(handle)
+                if get_file_info_by_handle_compat(handle.as_raw())?.FileId as u64
+                    == data.file_index =>
+            {
+                Ok(handle)
+            }
+            _ => Err(refused),
+        }
     }
 }
 
@@ -4337,7 +4394,7 @@ impl HostNodes for PassthroughFs {
         // links, as the Linux backend says of it through the descriptor it keeps.
         let handle = match self.open_host_node(&data) {
             Ok(handle) => handle,
-            Err(e) if is_missing(&e) => return Ok(missing),
+            Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(missing),
             Err(e) => return Err(win_err_to_linux(e)),
         };
         let info = get_file_info_by_handle_compat(handle.as_raw()).map_err(win_err_to_linux)?;
@@ -4363,7 +4420,7 @@ impl HostNodes for PassthroughFs {
         let data = self.inode_data(inode)?;
         let handle = match self.open_host_node(&data) {
             Ok(handle) => handle,
-            Err(e) if is_missing(&e) => return Ok(None),
+            Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(None),
             Err(e) => return Err(win_err_to_linux(e)),
         };
         let Some(path) = final_path(handle.as_raw()).map_err(win_err_to_linux)? else {
@@ -4409,6 +4466,7 @@ mod tests {
         GetCurrentProcess, OpenProcessToken, SetThreadToken,
     };
 
+    use super::super::super::policy::tests::identity_at;
     use super::*;
 
     /// As a root, for a path that is a full one: the tests look from outside the share.
@@ -7040,5 +7098,86 @@ mod tests {
             "a junction led out of the share"
         );
         assert!(share.outside.is_absolute() && fs::metadata(&share.outside).is_err());
+    }
+
+    /// Move entries of `share.base` into the directory "dir" of the share: they keep the access
+    /// control list of where they were, which names no `OWN_SID`.
+    fn move_into_dir(share: &Share, names: &[&str]) {
+        for name in names {
+            fs::rename(share.base.join(name), share.root.join("dir").join(name)).unwrap();
+        }
+    }
+
+    /// Serve `config` on a thread that is `Confined`.
+    fn serve_confined(config: Config, serve: impl FnOnce(PassthroughFs) + Send) {
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                let _confined = Confined::new();
+                let fs = PassthroughFs::new(config, Arc::new(InodeAllocator::new())).unwrap();
+                fs.init(FsOptions::empty()).unwrap();
+                serve(fs);
+            });
+            if let Err(panic) = served.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    /// Do `act` by the process's own token, from a `Confined` thread too.
+    fn from_outside(act: impl FnOnce() + Send) {
+        std::thread::scope(|scope| scope.spawn(act).join().unwrap());
+    }
+
+    /// A file the process may see, as its directory may be listed, and not open: what a policy
+    /// is told of it is what it is.
+    #[test]
+    fn a_file_that_refuses_the_process_is_identified_as_it_is() {
+        let share = Share::new("identified");
+        let dir_path = share.root.join("dir");
+        fs::create_dir(&dir_path).unwrap();
+        grant_own_sid(&share.root);
+        fs::write(share.base.join("file"), b"secret").unwrap();
+        fs::write(share.base.join("stray"), b"secret").unwrap();
+        fs::create_dir(share.base.join("folder")).unwrap();
+        move_into_dir(&share, &["file", "stray", "folder"]);
+        fs::hard_link(dir_path.join("file"), dir_path.join("other")).unwrap();
+        let ids = ["file", "folder"].map(|name| identity_at(&dir_path.join(name)));
+        let config = Config {
+            root: Some(Arc::new(SharedRoot::open(&share.root).unwrap())),
+            ..Default::default()
+        };
+
+        serve_confined(config, |fs| {
+            let dir = fs.lookup(CTX, fuse::ROOT_ID, c"dir").unwrap().inode;
+            let kinds = [
+                (c"file", S_IFREG as u32, 2),
+                (c"folder", libc::S_IFDIR as u32, 1),
+            ];
+            for ((name, kind, nlink), id) in kinds.into_iter().zip(ids) {
+                let inode = fs.lookup(CTX, dir, name).unwrap().inode;
+                if kind == S_IFREG as u32 {
+                    refused(fs.open(CTX, inode, false, 0), eacces(), "it was opened");
+                }
+                let by_name = fs.host_child(dir, name).unwrap().unwrap();
+                for node in [fs.host_node(inode).unwrap(), by_name] {
+                    assert_eq!((node.dev, node.ino), id, "{name:?}");
+                    assert_eq!(node.mode & libc::S_IFMT as u32, kind, "{name:?}");
+                    assert_ne!(node.mode & 0o777, 0, "{name:?}");
+                    assert_eq!(node.nlink, nlink, "{name:?}");
+                }
+            }
+
+            // Moved by the host, only its ID leads to it, which it refuses: that isn't a file
+            // that was removed. One that was has no links.
+            let stray = fs.lookup(CTX, dir, c"stray").unwrap().inode;
+            from_outside(|| fs::rename(dir_path.join("stray"), dir_path.join("moved")).unwrap());
+            refused(
+                fs.host_node(stray),
+                eacces(),
+                "a file elsewhere was identified",
+            );
+            from_outside(|| fs::remove_file(dir_path.join("moved")).unwrap());
+            assert_eq!(fs.host_node(stray).unwrap().nlink, 0);
+        });
     }
 }
