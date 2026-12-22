@@ -120,6 +120,8 @@ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 pub enum StartMicrovmError {
     /// Unable to attach block device to Vmm.
     AttachBlockDevice(io::Error),
+    /// The embedder's hook before the first vCPU failed.
+    BeforeVcpus(String),
     #[cfg(target_os = "macos")]
     /// Failed to create HVF in-kernel IrqChip.
     CreateHvfIrqChip(hvf::Error),
@@ -285,6 +287,9 @@ impl Display for StartMicrovmError {
         match *self {
             AttachBlockDevice(ref err) => {
                 write!(f, "Unable to attach block device to Vmm. Error: {err}")
+            }
+            BeforeVcpus(ref err) => {
+                write!(f, "The hook before the first vCPU failed: {err}")
             }
             #[cfg(target_os = "macos")]
             CreateHvfIrqChip(ref err) => {
@@ -782,6 +787,7 @@ pub fn build_microvm(
     _shutdown_efd: Option<EventFd>,
     _sender: Sender<WorkerMessage>,
     device_manager: Box<dyn crate::api::device_builders::DeviceManager<'_> + '_>,
+    before_vcpus: Option<crate::api::vmm_builder::BeforeVcpus<'_>>,
 ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     let payload = choose_payload(vm_resources)?;
 
@@ -1644,6 +1650,10 @@ pub fn build_microvm(
         }
 
         println!("Starting TEE/microVM.");
+    }
+
+    if let Some(hook) = before_vcpus {
+        hook().map_err(StartMicrovmError::BeforeVcpus)?;
     }
 
     vmm.start_vcpus(vcpus)

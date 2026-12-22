@@ -63,6 +63,25 @@ pub struct VmmBuilder<'vmm> {
     acpi: bool,
     smbios_oem_strings: Vec<String>,
     shutdown_support: bool,
+    before_vcpus: Option<BeforeVcpus<'vmm>>,
+}
+
+/// What [`VmmBuilder::before_vcpus`] runs.
+pub(crate) type BeforeVcpus<'vmm> = Box<dyn FnOnce() -> Result<(), String> + 'vmm>;
+
+// A closure has no form in the C API, so this isn't exported.
+impl<'vmm> VmmBuilder<'vmm> {
+    /// Run `hook` once in [`VmmBuilder::build`], on the thread that calls it,
+    /// after the VM and its devices are set up and before the first vCPU
+    /// runs. If it fails, so does the build, and the guest never runs.
+    ///
+    /// This is where a process can give up access that setting up a VM takes
+    /// and running one does not. Devices may have started threads by then.
+    /// A Nitro enclave has no vCPUs here, and building one with a hook fails.
+    pub fn before_vcpus(&mut self, hook: impl FnOnce() -> Result<(), String> + 'vmm) -> &mut Self {
+        self.before_vcpus = Some(Box::new(hook));
+        self
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(invariant('vmm)))]
@@ -592,6 +611,13 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
 
     #[cfg(feature = "aws-nitro")]
     if let PayloadKind::Nitro(nitro_config) = payload.kind {
+        if builder_cfg.before_vcpus.is_some() {
+            return Err(ConfigurationError::conflicting(
+                "before_vcpus",
+                "payload",
+                "a Nitro enclave has no vCPUs to run a hook before",
+            ));
+        }
         let enclave = nitro_config.into_enclave(vcpus_count, ram_mib as usize)?;
         return Ok(Vmm {
             connection: ControlConnection::new(),
@@ -727,6 +753,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         None,
         sender.clone(),
         device_manager,
+        builder_cfg.before_vcpus,
     )
     .map_err(configuration_error)?;
 
@@ -842,6 +869,40 @@ mod tests {
             .devices(MmioDeviceManager::new());
 
         assert!(!builder.device_manager.as_ref().unwrap().uses_pci());
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn failing_hook_before_vcpus_fails_the_build() {
+        use crate::api::MmioDeviceManager;
+
+        if std::fs::File::open("/dev/kvm").is_err() {
+            eprintln!("skipped: no /dev/kvm");
+            return;
+        }
+        let firmware = utils::tempfile::TempFile::new().unwrap();
+        firmware.as_file().set_len(64 << 10).unwrap();
+        let caller = std::thread::current().id();
+        let mut ran = 0;
+
+        let mut builder = VmmBuilder::new();
+        builder
+            .vcpus(1)
+            .unwrap()
+            .ram_mib(64)
+            .unwrap()
+            .payload(Payload::load_firmware(firmware.as_path(), "").unwrap())
+            .devices(MmioDeviceManager::new())
+            .before_vcpus(|| {
+                assert_eq!(std::thread::current().id(), caller);
+                ran += 1;
+                Err("no further".into())
+            });
+        let Err(ConfigurationError::Internal(err)) = builder.build() else {
+            panic!("expected the hook's error");
+        };
+        assert!(err.to_string().contains("no further"), "{err}");
+        assert_eq!(ran, 1);
     }
 
     #[test]
