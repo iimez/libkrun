@@ -13,6 +13,8 @@ use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(all(windows, not(any(feature = "tee", feature = "aws-nitro"))))]
+use std::os::windows::io::OwnedHandle;
 #[cfg(all(feature = "net", target_os = "windows"))]
 use std::os::windows::io::OwnedSocket;
 #[cfg(target_os = "windows")]
@@ -45,6 +47,8 @@ use devices::virtio::fs::FsPolicy;
 use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
+#[cfg(all(windows, not(any(feature = "tee", feature = "aws-nitro"))))]
+use devices::virtio::fs::{FsOpener, passthrough::SharedRoot};
 #[cfg(feature = "gpu")]
 use devices::virtio::gpu::GpuBackendConfig;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -936,6 +940,61 @@ impl FsDevice<'_> {
     }
 }
 
+/// A directory the embedder has open already.
+#[cfg(all(windows, not(any(feature = "tee", feature = "aws-nitro"))))]
+impl<'vmm> FsDevice<'vmm> {
+    /// As [`new`](Self::new), with the directory already open as `dir`, for a process that can't
+    /// open it by its path: nothing is opened or looked up by `host_path`, which is only what
+    /// messages call it.
+    ///
+    /// `dir` needs the right to read the directory's attributes (`FILE_READ_ATTRIBUTES`) and no
+    /// other. What is in it is opened by `opener`, and only by that, or without one with this
+    /// process's rights. Returns `ConfigurationError::InvalidArg` if `dir` is not a directory or
+    /// is a symlink or junction itself.
+    pub fn new_open(
+        tag: &str,
+        host_path: &Path,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
+    ) -> Result<Self, ConfigurationError> {
+        Self::new_open_inner(tag, host_path, dir, opener, false)
+    }
+
+    /// As [`new_open`](Self::new_open), and every write to the directory is refused with `EROFS`.
+    pub fn new_open_read_only(
+        tag: &str,
+        host_path: &Path,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
+    ) -> Result<Self, ConfigurationError> {
+        Self::new_open_inner(tag, host_path, dir, opener, true)
+    }
+
+    fn new_open_inner(
+        tag: &str,
+        host_path: &Path,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
+        read_only: bool,
+    ) -> Result<Self, ConfigurationError> {
+        let root = SharedRoot::from_handle(dir, opener)
+            .map_err(|e| ConfigurationError::invalid_arg("dir", e.to_string()))?;
+        let fs = devices::virtio::Fs::new_open(
+            tag.to_string(),
+            PermissionSemantics::LinuxComplete,
+            host_path.to_path_buf(),
+            root,
+            read_only,
+        )
+        .map_err(|e| {
+            ConfigurationError::Internal(
+                format!("cannot create the virtio-fs device: {e:?}").into(),
+            )
+        })?;
+        Ok(Self::with_fs(tag, fs))
+    }
+}
+
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 impl<'vmm> FsDevice<'vmm> {
     fn new_inner(
@@ -1050,16 +1109,17 @@ impl DynamicShares {
     /// messages call it.
     ///
     /// `dir` needs the right to read the directory's attributes (`FILE_READ_ATTRIBUTES`) and no
-    /// other: what is in it is opened with this process's rights. Returns
-    /// `ConfigurationError::InvalidArg` for a bad or taken name, or if `dir` is not a directory
+    /// other. What is in it is opened by `opener`, and only by that, or without one with this
+    /// process's rights. Returns `ConfigurationError::InvalidArg` for a bad or taken name, or if `dir` is not a directory
     /// or is a symlink or junction itself.
     pub fn add_open(
         &self,
         name: &str,
         host_path: &Path,
-        dir: std::os::windows::io::OwnedHandle,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
     ) -> Result<(), ConfigurationError> {
-        self.add_open_share(name, host_path, dir, false)
+        self.add_open_share(name, host_path, dir, opener, false)
     }
 
     /// As [`add_open`](Self::add_open), and every write to the directory is refused with `EROFS`.
@@ -1067,20 +1127,22 @@ impl DynamicShares {
         &self,
         name: &str,
         host_path: &Path,
-        dir: std::os::windows::io::OwnedHandle,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
     ) -> Result<(), ConfigurationError> {
-        self.add_open_share(name, host_path, dir, true)
+        self.add_open_share(name, host_path, dir, opener, true)
     }
 
     fn add_open_share(
         &self,
         name: &str,
         host_path: &Path,
-        dir: std::os::windows::io::OwnedHandle,
+        dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
         read_only: bool,
     ) -> Result<(), ConfigurationError> {
         self.inner
-            .add_open(name, host_path, dir, read_only)
+            .add_open(name, host_path, dir, opener, read_only)
             .map_err(|e| match e.raw_os_error() {
                 Some(libc::ENOTDIR) => dynamic_share_error("dir", e),
                 _ => dynamic_share_error("name", e),

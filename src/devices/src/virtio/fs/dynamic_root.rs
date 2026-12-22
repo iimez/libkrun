@@ -18,6 +18,8 @@ use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+#[cfg(windows)]
+use super::FsOpener;
 use super::filesystem::{
     Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
     OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
@@ -119,17 +121,20 @@ impl DynamicShares {
     /// directory's attributes and no other; `host_path` is only what messages call it, and
     /// nothing is opened or looked up by it. Fails with `ENOTDIR` if `dir` is a file, and also
     /// if it's a symlink or a junction itself.
+    ///
+    /// With an `opener`, what is in the directory is reached only through that.
     #[cfg(windows)]
     pub fn add_open(
         &self,
         name: &str,
         host_path: &Path,
         dir: OwnedHandle,
+        opener: Option<Arc<dyn FsOpener>>,
         read_only: bool,
     ) -> io::Result<()> {
         self.insert(name, || {
             Ok(ShareConfig {
-                root: Some(Arc::new(passthrough::SharedRoot::from_handle(dir)?)),
+                root: Some(Arc::new(passthrough::SharedRoot::from_handle(dir, opener)?)),
                 host_path: host_path.to_path_buf(),
                 read_only,
             })
@@ -1460,11 +1465,11 @@ mod tests {
         let nowhere = Path::new(r"Q:\nowhere\at all");
         let shares = DynamicShares::new();
         shares
-            .add_open("before", nowhere, open_attributes(a.path()), false)
+            .add_open("before", nowhere, open_attributes(a.path()), None, false)
             .unwrap();
         let fs = mounted(&shares);
         shares
-            .add_open("after", nowhere, open_attributes(b.path()), true)
+            .add_open("after", nowhere, open_attributes(b.path()), None, true)
             .unwrap();
         shares.add("path", a.path(), false).unwrap();
         assert_eq!(
@@ -1485,7 +1490,8 @@ mod tests {
         );
 
         // The same checks as by a path.
-        let add = |name, path: &Path| shares.add_open(name, nowhere, open_attributes(path), false);
+        let add =
+            |name, path: &Path| shares.add_open(name, nowhere, open_attributes(path), None, false);
         assert_eq!(errno(add("a/b", a.path())), libc::EINVAL);
         assert_eq!(errno(add("after", a.path())), libc::EEXIST);
         assert_eq!(errno(add("f", &a.0.join("file"))), libc::ENOTDIR);

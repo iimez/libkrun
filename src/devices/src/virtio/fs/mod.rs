@@ -50,6 +50,8 @@ pub use self::filesystem::ExportTable;
 pub use self::policy::{
     FsDeferral, FsObject, FsOp, FsPolicy, FsRequest, FsRequestId, FsVerdict, HostNode,
 };
+#[cfg(target_os = "windows")]
+pub use self::windows::opener::{FsOpen, FsOpened, FsOpener};
 
 /// Guest file-data caching policy for a host-backed virtio-fs filesystem.
 #[cfg_attr(

@@ -64,6 +64,8 @@ pub use devices::virtio::block::{DiskFormat, SyncMode};
 pub use devices::virtio::fs::{
     FsDeferral, FsObject, FsOp, FsPolicy, FsRequest, FsRequestId, FsVerdict, HostNode,
 };
+#[cfg(all(windows, not(any(feature = "tee", feature = "aws-nitro"))))]
+pub use devices::virtio::fs::{FsOpen, FsOpened, FsOpener};
 #[cfg(feature = "ffi")]
 pub use error::LogError;
 pub use error::{

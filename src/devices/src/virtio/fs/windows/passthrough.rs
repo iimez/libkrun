@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsString};
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::mem::{self, ManuallyDrop};
@@ -73,6 +74,7 @@ use super::super::fuse;
 use super::super::multikey::MultikeyBTreeMap;
 use super::super::policy::{HostNode, HostNodes};
 use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
+use super::opener::FsOpener;
 
 // Every Linux xattr except `security.capability`, packed as `[name_len: u8]
 // [value_len: u16 LE][name][value]` entries. One EA holds them all because NTFS
@@ -1869,8 +1871,20 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
 
 /// The directory a share serves, open for as long as anything serves it. The handle has only the
 /// right to read the directory's attributes, which every open beneath it can start from.
-#[derive(Debug)]
-pub struct SharedRoot(HandleGuard);
+pub struct SharedRoot {
+    dir: HandleGuard,
+    /// Asked for what is in the directory, and for the directory itself by its path or ID.
+    opener: Option<Arc<dyn FsOpener>>,
+}
+
+impl fmt::Debug for SharedRoot {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("SharedRoot")
+            .field("dir", &self.dir)
+            .field("opener", &self.opener.is_some())
+            .finish()
+    }
+}
 
 // A HANDLE may be used from any thread.
 unsafe impl Send for SharedRoot {}
@@ -1886,23 +1900,28 @@ impl SharedRoot {
                 "Reparse point detected — path is not safe",
             )));
         }
-        Ok(Self(root))
+        Ok(Self {
+            dir: root,
+            opener: None,
+        })
     }
 
     /// The directory open as `dir`, with at least the right to read its attributes. Fails with
     /// `ENOTDIR` if it's a file or a reparse point.
-    pub fn from_handle(dir: OwnedHandle) -> io::Result<Self> {
+    ///
+    /// With an `opener`, what is in it is reached only through that.
+    pub fn from_handle(dir: OwnedHandle, opener: Option<Arc<dyn FsOpener>>) -> io::Result<Self> {
         let root = HandleGuard(dir.into_raw_handle());
         let info = get_file_info_by_handle(root.as_raw())?;
         let kind = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
         if info.FileAttributes & kind != FILE_ATTRIBUTE_DIRECTORY {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        Ok(Self(root))
+        Ok(Self { dir: root, opener })
     }
 
     fn as_raw(&self) -> HANDLE {
-        self.0.as_raw()
+        self.dir.as_raw()
     }
 }
 

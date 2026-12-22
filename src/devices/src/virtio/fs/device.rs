@@ -161,13 +161,6 @@ impl Fs {
         read_only: bool,
         virtual_entries: Vec<VirtualDirEntry<'static>>,
     ) -> super::Result<Fs> {
-        let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
-
-        let tag = fs_id.into_bytes();
-        let mut config = VirtioFsConfig::default();
-        config.tag[..tag.len()].copy_from_slice(tag.as_slice());
-        config.num_request_queues = 1u32.to_le();
-
         let fs_cfg = shared_dir.map(|root_dir| passthrough::Config {
             // Opened now, not when the guest activates the device: the process may have given up
             // the right to reach it by its path by then. What's wrong with it is reported then.
@@ -176,6 +169,40 @@ impl Fs {
             root_dir,
             ..Default::default()
         });
+        Self::with_config(fs_id, semantics, fs_cfg, read_only, virtual_entries)
+    }
+
+    /// As [`new`](Self::new), with the directory to share already open as `root`. `shared_dir` is
+    /// only what messages call it: nothing is opened or looked up by it.
+    #[cfg(target_os = "windows")]
+    pub fn new_open(
+        fs_id: String,
+        semantics: PermissionSemantics,
+        shared_dir: PathBuf,
+        root: passthrough::SharedRoot,
+        read_only: bool,
+    ) -> super::Result<Fs> {
+        let fs_cfg = passthrough::Config {
+            root: Some(Arc::new(root)),
+            root_dir: shared_dir,
+            ..Default::default()
+        };
+        Self::with_config(fs_id, semantics, Some(fs_cfg), read_only, Vec::new())
+    }
+
+    fn with_config(
+        fs_id: String,
+        semantics: PermissionSemantics,
+        fs_cfg: Option<passthrough::Config>,
+        read_only: bool,
+        virtual_entries: Vec<VirtualDirEntry<'static>>,
+    ) -> super::Result<Fs> {
+        let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+
+        let tag = fs_id.into_bytes();
+        let mut config = VirtioFsConfig::default();
+        config.tag[..tag.len()].copy_from_slice(tag.as_slice());
+        config.num_request_queues = 1u32.to_le();
 
         let allow_idmap = matches!(semantics, PermissionSemantics::LinuxComplete);
 
