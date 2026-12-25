@@ -1133,11 +1133,15 @@ impl PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
+        // Opened each time, also where a host file is there to share: whether the file may be opened
+        // is the host's to say now, by its permissions, or for a sandbox around the VMM by where
+        // the file is, and the handles there are may be from before it changed or moved.
+        let opened = self.open_inode(inode, flags)?;
         let mut shared = data.read_only_file.lock().unwrap();
         if let Some(file) = shared.upgrade() {
             return Ok(file);
         }
-        let file = Arc::new(RwLock::new(self.open_inode(inode, flags)?));
+        let file = Arc::new(RwLock::new(opened));
         *shared = Arc::downgrade(&file);
         Ok(file)
     }
@@ -3419,6 +3423,22 @@ mod tests {
             let handle = share.open(inode, libc::O_RDONLY | flags);
             assert_eq!(share.fd(plain), share.fd(handle), "flags {flags:#x}");
         }
+    }
+
+    #[test]
+    fn a_shared_host_file_is_not_handed_out_where_the_host_refuses_an_open() {
+        let share = Share::with_file("refused");
+        let inode = share.inode("refused");
+        let first = share.open(inode, libc::O_RDONLY);
+
+        let path = share.dir.join("refused");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = share.fs.open(CTX, inode, false, libc::O_RDONLY as u32);
+        assert_eq!(refused.err().unwrap().raw_os_error(), Some(LINUX_EACCES));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let second = share.open(inode, libc::O_RDONLY);
+        assert_eq!(share.fd(first), share.fd(second));
     }
 
     #[test]
