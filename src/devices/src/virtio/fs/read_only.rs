@@ -12,7 +12,6 @@
 use crossbeam_channel::Sender;
 use std::ffi::CStr;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +25,7 @@ use super::filesystem::{
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
 use super::passthrough::{self, PassthroughFs};
-use super::policy::{HostNode, HostNodes};
+use super::policy::{HostNode, HostNodes, HostPlace};
 #[cfg(target_os = "windows")]
 use super::windows::fs_utils;
 use crate::virtio::bindings;
@@ -76,8 +75,8 @@ impl HostNodes for PassthroughFsRo {
         self.inner.host_child(parent, name)
     }
 
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
-        self.inner.host_path(inode)
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
+        self.inner.host_place(inode)
     }
 }
 

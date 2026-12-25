@@ -35,7 +35,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::policy::{HostNode, HostNodes};
+use super::super::policy::{HostNode, HostNodes, HostPlace};
 pub use super::super::{CachePolicy, PermissionSemantics};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
@@ -3238,18 +3238,21 @@ impl HostNodes for PassthroughFs {
         }
     }
 
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
         let path = match self.current_path(inode) {
             Ok(path) => path,
-            Err(e) if is_enoent(&e) => return Ok(None),
+            Err(e) if is_enoent(&e) => return Ok(HostPlace::Unknown),
             Err(e) => return Err(e),
         };
         let root = self.current_path(fuse::ROOT_ID)?;
         // Asked after the path, so a file removed while it was read back isn't given one.
         if self.host_node(inode)?.nlink == 0 {
-            return Ok(None);
+            return Ok(HostPlace::Unknown);
         }
-        Ok(path.strip_prefix(root).ok().map(Path::to_path_buf))
+        Ok(match path.strip_prefix(root) {
+            Ok(path) => HostPlace::Inside(path.to_path_buf()),
+            Err(_) => HostPlace::Outside,
+        })
     }
 }
 

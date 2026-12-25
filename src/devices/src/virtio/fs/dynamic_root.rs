@@ -27,7 +27,7 @@ use super::filesystem::{
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
 use super::passthrough::{self, PassthroughFs};
-use super::policy::{HostNode, HostNodes};
+use super::policy::{HostNode, HostNodes, HostPlace};
 use super::read_only::PassthroughFsRo;
 use crate::virtio::bindings;
 use crate::virtio::linux_errno;
@@ -455,16 +455,18 @@ impl HostNodes for DynamicRootFs {
         with_fs!(share, fs => fs.host_child(parent, name))
     }
 
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
         if inode == fuse::ROOT_ID {
-            return Ok(Some(PathBuf::new()));
+            return Ok(HostPlace::Inside(PathBuf::new()));
         }
         let (share, inode) = self.route(inode)?;
         if !self.visible(&share) {
-            return Ok(None);
+            return Ok(HostPlace::Outside);
         }
-        let path = with_fs!(share, fs => fs.host_path(inode))?;
-        Ok(path.map(|path| name_path(&share.name).join(path)))
+        Ok(match with_fs!(share, fs => fs.host_place(inode))? {
+            HostPlace::Inside(path) => HostPlace::Inside(name_path(&share.name).join(path)),
+            place => place,
+        })
     }
 
     fn entry_name(&self, inode: Inode) -> Option<CString> {

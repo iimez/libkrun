@@ -72,7 +72,7 @@ use super::super::super::linux_errno::{linux_errno_raw, linux_error};
 use super::super::filesystem::*;
 use super::super::fuse;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::policy::{HostNode, HostNodes};
+use super::super::policy::{HostNode, HostNodes, HostPlace};
 use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
 use super::opener::{FsOpen, FsOpener};
 
@@ -4605,6 +4605,30 @@ impl PassthroughFs {
     }
 }
 
+impl PassthroughFs {
+    /// The path of a node ID in the share, `None` where there is none or the drive can't tell.
+    fn path_in_share(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+        let data = self.inode_data(inode)?;
+        if let Some(opener) = self.root.as_root().opener {
+            // The ID of a file on another volume, which a junction leads to, is not of the
+            // share's: neither is its path.
+            return match data.volume_serial == self.root_volume_serial {
+                true if inode == fuse::ROOT_ID => Ok(Some(PathBuf::new())),
+                true => opener
+                    .path(data.file_index)
+                    .map_err(|status| win_err_to_linux(opener_error(status))),
+                false => Ok(None),
+            };
+        }
+        let handle = match self.open_host_node(&data) {
+            Ok(handle) => handle,
+            Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(None),
+            Err(e) => return Err(win_err_to_linux(e)),
+        };
+        path_beneath(self.root.as_raw(), handle.as_raw()).map_err(win_err_to_linux)
+    }
+}
+
 impl HostNodes for PassthroughFs {
     fn host_node(&self, inode: Inode) -> io::Result<HostNode> {
         let data = self.inode_data(inode)?;
@@ -4651,25 +4675,11 @@ impl HostNodes for PassthroughFs {
             .map(|(info, stored, volume_serial)| self.host_node_of(&info, volume_serial, stored)))
     }
 
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
-        let data = self.inode_data(inode)?;
-        if let Some(opener) = self.root.as_root().opener {
-            // The ID of a file on another volume, which a junction leads to, is not of the
-            // share's: neither is its path.
-            return match data.volume_serial == self.root_volume_serial {
-                true if inode == fuse::ROOT_ID => Ok(Some(PathBuf::new())),
-                true => opener
-                    .path(data.file_index)
-                    .map_err(|status| win_err_to_linux(opener_error(status))),
-                false => Ok(None),
-            };
-        }
-        let handle = match self.open_host_node(&data) {
-            Ok(handle) => handle,
-            Err(e) if is_missing(&e) || is_being_deleted(&e) => return Ok(None),
-            Err(e) => return Err(win_err_to_linux(e)),
-        };
-        path_beneath(self.root.as_raw(), handle.as_raw()).map_err(win_err_to_linux)
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
+        Ok(match self.path_in_share(inode)? {
+            Some(path) => HostPlace::Inside(path),
+            None => HostPlace::Unknown,
+        })
     }
 }
 

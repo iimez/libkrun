@@ -257,6 +257,17 @@ impl From<Place<'_>> for AskedPlace {
     }
 }
 
+/// Where the host has the file behind a node ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostPlace {
+    /// In the share, at this path relative to its root.
+    Inside(PathBuf),
+    /// At a path that isn't in the share: it was moved out.
+    Outside,
+    /// At no path the host can tell: the name it was found by was removed.
+    Unknown,
+}
+
 /// What the host knows about the files a node ID or a name stands for.
 pub(crate) trait HostNodes {
     /// The host file behind a node ID.
@@ -264,9 +275,17 @@ pub(crate) trait HostNodes {
     /// The host file named `name` in the directory `parent`, not following a symlink, or `None`
     /// if there is none.
     fn host_child(&self, parent: Inode, name: &CStr) -> io::Result<Option<HostNode>>;
-    /// The path of a node ID relative to the root of the share, as the host resolves its
-    /// descriptor now, or `None` if it is no longer reachable from the root.
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>>;
+    /// Where a node ID is, as the host resolves its descriptor now.
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace>;
+    /// The path of a node ID relative to the root of the share, or `None` if it is no longer
+    /// reachable from the root.
+    #[cfg(all(test, not(target_os = "linux")))]
+    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+        Ok(match self.host_place(inode)? {
+            HostPlace::Inside(path) => Some(path),
+            HostPlace::Outside | HostPlace::Unknown => None,
+        })
+    }
     /// The entry of a dynamic share that a node ID is in, by its name: known from the ID, so
     /// also where the path isn't. `None` for a share of its own, the dynamic share's root, and
     /// an entry since removed.
@@ -288,7 +307,7 @@ pub struct FsObject<'a> {
     place: Place<'a>,
     node: OnceCell<Option<HostNode>>,
     parent: OnceCell<Option<HostNode>>,
-    path: OnceCell<Option<PathBuf>>,
+    host_place: OnceCell<HostPlace>,
     entry: OnceCell<Option<CString>>,
     unidentified: Cell<bool>,
 }
@@ -300,7 +319,7 @@ impl<'a> FsObject<'a> {
             place,
             node: OnceCell::new(),
             parent: OnceCell::new(),
-            path: OnceCell::new(),
+            host_place: OnceCell::new(),
             entry: OnceCell::new(),
             unidentified: Cell::new(false),
         }
@@ -372,24 +391,41 @@ impl<'a> FsObject<'a> {
     /// empty path. It is `None` when the host can't tell: the file was removed, moved out of the
     /// share, or the name isn't a single path component.
     pub fn path(&self) -> Option<&Path> {
-        self.path
-            .get_or_init(|| {
-                let path = match self.place {
-                    Place::Node(inode) => self.nodes.host_path(inode),
-                    Place::Entry { parent, name } => {
-                        let name = component(name)?;
-                        self.nodes
-                            .host_path(parent)
-                            .map(|dir| dir.map(|dir| dir.join(name)))
-                    }
-                };
-                path.unwrap_or_else(|e| {
-                    debug!("virtio-fs policy: can't find the path of a file: {e}");
-                    self.unidentified.set(true);
-                    None
-                })
+        match self.host_place() {
+            HostPlace::Inside(path) => Some(path),
+            HostPlace::Outside | HostPlace::Unknown => None,
+        }
+    }
+
+    /// Whether the host has the file, or the directory the name is in, at a path outside the
+    /// share: it was moved out. `path()` is then `None`, as it is for a file whose name was
+    /// removed, which may still have others. Both are told from one look at the host, so a file
+    /// moved meanwhile isn't taken for one that never left. A Windows host doesn't tell the two
+    /// apart: there it is false.
+    pub fn outside(&self) -> bool {
+        *self.host_place() == HostPlace::Outside
+    }
+
+    fn host_place(&self) -> &HostPlace {
+        self.host_place.get_or_init(|| {
+            let place = match self.place {
+                Place::Node(inode) => self.nodes.host_place(inode),
+                Place::Entry { parent, name } => {
+                    let Some(name) = component(name) else {
+                        return HostPlace::Unknown;
+                    };
+                    self.nodes.host_place(parent).map(|dir| match dir {
+                        HostPlace::Inside(dir) => HostPlace::Inside(dir.join(name)),
+                        place => place,
+                    })
+                }
+            };
+            place.unwrap_or_else(|e| {
+                debug!("virtio-fs policy: can't find the path of a file: {e}");
+                self.unidentified.set(true);
+                HostPlace::Unknown
             })
-            .as_deref()
+        })
     }
 }
 
@@ -1420,6 +1456,49 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_moved_out_is_told_from_one_whose_name_was_removed_by_one_look() {
+        let share = Share::new("outside");
+        let out = share.dir.with_extension("out");
+        fs::create_dir(&out).unwrap();
+        fs::hard_link(share.dir.join("file"), share.dir.join("other")).unwrap();
+        let (file, dir) = (share.inode("file"), share.inode("dir"));
+        let (seen, back) = (
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(None)),
+        );
+        let (record, moves) = (seen.clone(), back.clone());
+        share.rule(move |request| {
+            let object = request.object();
+            let path = object.path().is_some();
+            // The host moves it back between two questions about it.
+            if let Some((from, to)) = moves.write().unwrap().take() {
+                let (from, to): (PathBuf, PathBuf) = (from, to);
+                fs::rename(from, to).unwrap();
+            }
+            record.write().unwrap().push((path, object.outside()));
+            FsVerdict::Deny(REFUSED)
+        });
+        let open = |inode| drop(share.fs.open(ctx(), inode, false, O_RDONLY as u32));
+        open(file);
+        fs::remove_file(share.dir.join("file")).unwrap();
+        open(file);
+        fs::rename(share.dir.join("dir"), out.join("dir")).unwrap();
+        let _ = share
+            .fs
+            .mkdir(ctx(), dir, c"sub", 0o755, 0, Extensions::default());
+        *back.write().unwrap() = Some((out.join("dir"), share.dir.join("dir")));
+        open(dir);
+        open(dir);
+        fs::remove_dir_all(&out).unwrap();
+        let (inside, outside) = ((true, false), (false, true));
+        assert_eq!(seen.read().unwrap()[0], inside);
+        #[cfg(target_os = "linux")]
+        assert_eq!(seen.read().unwrap()[1], (false, false), "a name removed");
+        assert_eq!(seen.read().unwrap()[2..], [outside, outside, inside]);
+    }
+
     /// A host that fails every question about the node IDs in `failing` with an errno.
     struct Failing {
         failing: Vec<Inode>,
@@ -1451,8 +1530,8 @@ pub(crate) mod tests {
             self.answer(parent, None)
         }
 
-        fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
-            self.answer(inode, Some(PathBuf::from("path")))
+        fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
+            self.answer(inode, HostPlace::Inside(PathBuf::from("path")))
         }
     }
 

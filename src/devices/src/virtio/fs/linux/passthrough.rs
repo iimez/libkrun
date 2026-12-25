@@ -28,7 +28,7 @@ use super::super::filesystem::{
 use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
-use super::super::policy::{HostNode, HostNodes};
+use super::super::policy::{HostNode, HostNodes, HostPlace};
 pub use super::super::{CachePolicy, PermissionSemantics};
 
 const EMPTY_CSTR: &[u8] = b"\0";
@@ -2325,17 +2325,17 @@ impl HostNodes for PassthroughFs {
         Ok(Some(host_node(statx(&f)?)))
     }
 
-    fn host_path(&self, inode: Inode) -> io::Result<Option<PathBuf>> {
+    fn host_place(&self, inode: Inode) -> io::Result<HostPlace> {
         let data = self.inode_data(inode)?;
         let root = self.inode_data(fuse::ROOT_ID)?;
         let path = self.current_path(&data.file)?;
         let Ok(relative) = path.strip_prefix(self.current_path(&root.file)?) else {
-            return Ok(None);
+            return Ok(HostPlace::Outside);
         };
         // Asked after the path, so a file removed while it was read back isn't given one.
         let st = statx(&data.file)?.0;
         if st.st_nlink == 0 {
-            return Ok(None);
+            return Ok(HostPlace::Unknown);
         }
         // The kernel appends " (deleted)" to a name that was removed, even while the file has
         // other names; a file may also really be called that. The path holds only if it still
@@ -2343,9 +2343,9 @@ impl HostNodes for PassthroughFs {
         if path.as_os_str().as_bytes().ends_with(b" (deleted)")
             && !names_file(&root.file, relative, &st)?
         {
-            return Ok(None);
+            return Ok(HostPlace::Unknown);
         }
-        Ok(Some(relative.to_path_buf()))
+        Ok(HostPlace::Inside(relative.to_path_buf()))
     }
 }
 
