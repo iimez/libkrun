@@ -908,6 +908,16 @@ impl PassthroughFs {
             parent,
             name.to_string_lossy()
         );
+        let mut path = self.directory_prefix(parent)?;
+        path.push_str(&name.to_string_lossy());
+        let cstr = CString::new(path).map_err(|_| einval())?;
+        debug!("name_to_path: path={}", cstr.to_string_lossy());
+        Ok(cstr)
+    }
+
+    // readdir needs the directory before it appends a name from the stream.
+    // An empty name is not a valid child for name_to_path.
+    fn directory_prefix(&self, parent: Inode) -> io::Result<String> {
         let data = self
             .inodes
             .read()
@@ -920,15 +930,7 @@ impl PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
         }
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
-        debug!("name_to_path: path={}", cstr.to_string_lossy());
-        Ok(cstr)
+        Ok(format!("/.vol/{}/{}/", data.dev, data.ino))
     }
 
     fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<File> {
@@ -1801,7 +1803,7 @@ impl FileSystem for PassthroughFs {
             |mut entry, may_have_override| {
                 if may_have_override {
                     if path.is_empty() {
-                        path = self.name_to_path(inode, c"")?.into_bytes();
+                        path = self.directory_prefix(inode)?.into_bytes();
                     }
                     let prefix_len = path.len();
                     path.extend_from_slice(entry.name);
@@ -3314,6 +3316,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn read_only_share_lists_empty_and_nonempty_regular_files() {
+        let share = Share::with_file("nonempty");
+        File::create(share.dir.join("empty")).unwrap();
+        let readonly =
+            PassthroughFsRo::new(share.fs.cfg.clone(), Arc::new(InodeAllocator::new())).unwrap();
+        readonly.init(FsOptions::empty()).unwrap();
+        let handle = readonly
+            .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
+            .unwrap()
+            .0
+            .unwrap();
+        let mut names = Vec::new();
+        readonly
+            .readdir(CTX, fuse::ROOT_ID, handle, 4096, 0, |entry| {
+                names.push(entry.name.to_vec());
+                Ok(1)
+            })
+            .unwrap();
+        names.sort();
+        assert_eq!(names, [b"empty".to_vec(), b"nonempty".to_vec()]);
     }
 
     #[test]
